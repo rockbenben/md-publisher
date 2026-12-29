@@ -6,10 +6,13 @@ export default function ProgressBanner({
   visible,
   text,
   onCancel,
+  cancelling,
 }: {
   visible: boolean;
   text: string;
   onCancel: () => void;
+  /** A cancel request is in flight — keep it from being fired repeatedly. */
+  cancelling: boolean;
 }) {
   return (
     <AnimatePresence>
@@ -24,11 +27,13 @@ export default function ProgressBanner({
           <span className="progress__pulse">
             <LoadingOutlined />
           </span>
-          <span className="progress__text">{text || '正在发布…'}</span>
+          <span className="progress__text" role="status" aria-live="polite">
+            {text || '正在准备填写…'}
+          </span>
           {/* The banner only exists while publishing, so cancelling is always
               available here — a separate canCancel flag was always true. */}
-          <Button danger size="small" onClick={onCancel}>
-            取消
+          <Button danger size="small" onClick={onCancel} loading={cancelling} disabled={cancelling}>
+            {cancelling ? '取消中' : '取消'}
           </Button>
         </motion.div>
       )}

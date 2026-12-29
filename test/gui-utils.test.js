@@ -89,16 +89,24 @@ test('sanitizeSettings: keeps a string chromePath, rejects a non-string one', ()
   assert.equal(bad.chromePath, 'keep', 'mistyped chromePath ignored, current preserved');
 });
 
-test('sanitizeSettings: never lets a client overwrite server-owned loginStatus', () => {
-  // loginStatus is persisted by the server's login check; a client save carries
-  // a stale snapshot and must not clobber it.
+test('sanitizeSettings: accepts only known theme modes and preserves the rest', () => {
+  assert.equal(sanitizeSettings({}, { theme: 'dark' }).theme, 'dark');
+  assert.equal(sanitizeSettings({}, { theme: 'light' }).theme, 'light');
+  assert.equal(sanitizeSettings({}, { theme: 'system' }).theme, 'system');
+  const bad = sanitizeSettings({ theme: 'dark', articleDir: 'D:/blog' }, { theme: 'neon' });
+  assert.equal(bad.theme, 'dark', 'unknown mode ignored, current preserved');
+  assert.equal(bad.articleDir, 'D:/blog', 'untouched field preserved');
+});
+
+test('sanitizeSettings: drops legacy loginStatus and rejects client-provided observations', () => {
+  // Historical observations must never be saved as configuration.
   const current = { loginStatus: { zhihu: { loggedIn: true } } };
   const out = sanitizeSettings(current, {
     articleDir: 'D:/blog',
     loginStatus: { zhihu: { loggedIn: false } }, // stale — must be ignored
   });
   assert.equal(out.articleDir, 'D:/blog');
-  assert.deepEqual(out.loginStatus, { zhihu: { loggedIn: true } }, 'server value preserved');
+  assert.ok(!('loginStatus' in out), 'old observations removed');
 });
 
 test('sanitizeSettings: drops unknown keys', () => {

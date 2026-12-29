@@ -1,36 +1,49 @@
-# md-publisher
+# MD Publisher
 
-> Markdown 一稿多发 —— 写一次，自动填充 6 个内容平台，最后一步永远由你点。
+<em>Markdown 一稿多发：批量填写六个平台的草稿，核对后手动发布。</em>
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE) [![365 开源计划 #043](https://img.shields.io/badge/365%20%E5%BC%80%E6%BA%90%E8%AE%A1%E5%88%92-%23043-1f6feb)](https://github.com/rockbenben/365opensource)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE) [![365 开源计划 #044](https://img.shields.io/badge/365%20%E5%BC%80%E6%BA%90%E8%AE%A1%E5%88%92-%23044-1f6feb)](https://github.com/rockbenben/365opensource)
 
-[⬇ 下载桌面应用](https://github.com/rockbenben/md-publisher/releases) · [📖 使用说明](usage.md) · [🐛 提 Issue](https://github.com/rockbenben/md-publisher/issues) · [🛠 从源码运行](#从源码运行)
+[**下载桌面应用**](https://github.com/rockbenben/md-publisher/releases/latest) · [使用说明](usage.md) · [CLI / 源码运行](#从源码运行)
 
-![md-publisher 桌面应用界面：左侧稿件列表与勾选，右侧六个平台的登录状态与登录检测](docs/images/hero.png)
+Windows、macOS、Linux 桌面应用无需安装 Node.js，但需已有 Chromium 浏览器和目标平台账号。X 需具备长文（Articles）权限。
 
-基于 Playwright 浏览器自动化：工具打开各平台编辑器、自动填写标题与正文，**你只需检查后点击各平台的「发布」**。工具完全跑在本机，不会自己把稿件发到任何地方；文章真正上线，只发生在你于对应平台点下「发布」的那一步。
+自动打开少数派、知乎、微信公众号、什么值得买、掘金、X 的编辑器，填标题、正文和封面。它不会代替你点击最终发布按钮，但稿件及图片会进入目标平台的编辑器或草稿；公众号转换步骤会打开 md.doocs.org。请在填写前确认内容适合发往所选网站。
+
+![MD Publisher 桌面应用：稿件、平台勾选与登录检测](docs/images/hero.png)
+
+## 快速开始
+
+1. 从 [Releases](https://github.com/rockbenben/md-publisher/releases/latest) 下载对应系统和架构的成品：Windows 安装 EXE、macOS DMG（Intel / Apple Silicon）、Linux AppImage / DEB / RPM（x64 / ARM64）。
+2. 在电脑上保存示例文件 `hello.md`（不能命名为 `README.md`），通过稿件区选择该文件或其目录。
+
+   ```markdown
+   # 我的第一篇文章
+
+   这是一篇测试稿件。
+   ```
+
+3. 勾选这篇稿件和一个平台，点击「检测登录」。如果尚未登录，请在工具打开的浏览器中手动登录，该登录态在本机保存、可下次复用；状态「待确认」不等于未登录。
+4. 点击「开始填写」，看到编辑器中的标题和测试正文即完成第一次试用。你可检查、修改、保留草稿或关闭页面；不想上线时不用点击「发布」。
 
 ## 支持范围
 
-| 维度 | 支持情况 |
-| --- | --- |
-| 操作系统 | Windows / macOS / Linux |
-| 浏览器 | 系统已安装的 Chrome / Edge / Brave / Vivaldi / 360 / QQ 等 Chromium 内核浏览器（Windows 自带 Edge） |
-| 文章格式 | Markdown（`.md` `.markdown` `.mdown` `.mkd` `.mkdn` `.mdwn` `.mdx` `.txt`） |
-| 发布平台 | 少数派、知乎、微信公众号、什么值得买、掘金、X (Twitter) |
+- **操作系统：** Windows / macOS / Linux。
+- **浏览器：** 系统已安装的 Chrome / Edge / Brave / Vivaldi / 360 / QQ 等 Chromium 内核浏览器（Windows 自带 Edge）。
+- **文章格式：** `.md` `.markdown` `.mdown` `.mkd` `.mkdn` `.mdwn` `.mdx` `.txt`。
 
-扫描目录时会自动跳过 `README.md`、`CHANGELOG.md`、`LICENSE.*`，以及 `node_modules/`、隐藏目录和 `user-data/`。
+扫描目录时会自动跳过 `README.md`、`CHANGELOG.md`、`LICENSE.md` / `LICENSE.txt`，以及 `node_modules/`、隐藏目录和 `user-data/`。
 
 ### 各平台自动做到哪一步
 
-| 平台 | 标识 | 自动操作 | 封面 |
-| --- | --- | --- | --- |
-| 少数派 | `sspai` | 填写标题 → 粘贴 Markdown → 触发格式转换 → 设置封面 | ✓ |
-| 知乎 | `zhihu` | 填写标题 → 粘贴 Markdown → 自动解析 → 设置封面 | ✓ |
-| 微信公众号 | `wechat` | Markdown 转富文本 → 填写标题/摘要 → 粘贴内容 → 上传设置封面 | ✓ |
-| 什么值得买 | `smzdm` | 填写标题 → Markdown 转 HTML 后粘贴 → 上传长图封面 | ✓ |
-| 掘金 | `juejin` | 填写标题 → 粘贴 Markdown 原文 → 发布抽屉内上传封面 | ✓ |
-| X (Twitter) | `x` | 填写标题 → 粘贴富文本 → 上传图片/代码块 → 设置封面 | ✓ |
+所有平台都支持自动填写标题和正文、设置封面。各有不同：
+
+- **少数派（`sspai`）：** 粘贴 Markdown 并触发格式转换。
+- **知乎（`zhihu`）：** 粘贴 Markdown 并自动解析。
+- **微信公众号（`wechat`）：** Markdown 转富文本、填写摘要、上传封面。
+- **什么值得买（`smzdm`）：** Markdown 转 HTML 后粘贴、上传长图封面。
+- **掘金（`juejin`）：** 粘贴 Markdown 原文、匹配分类与标签。
+- **X（`x`）：** 粘贴富文本、上传正文图片及插入代码块。
 
 工具填完会保持页面打开，由你检查内容并手动点击该平台的「发布」。需要更多平台请到 [Issues](https://github.com/rockbenben/md-publisher/issues) 提。
 
@@ -39,15 +52,14 @@
 - **多篇 × 多平台** —— 一次勾选多篇文章和多个平台，批量自动填充
 - **内容按平台适配** —— 原文粘贴、转富文本还是转 HTML，由各平台的编辑器决定
 - **提示语法转换** —— GitHub 风格的 `> [!NOTE]` 等提示框自动转成 emoji 标签
-- **发布可取消** —— GUI 中发布过程可随时中断，已填好的平台不受影响
+- **历史记录与失败重试** —— 按稿件和平台查看填写时间、结果及失败原因，支持筛选后批量重试。再次填写内容未变的稿件时会提示确认。
+- **填写可取消** —— GUI 可中断批次；已创建或填写的草稿不会自动撤销
 
-## 快速开始
+应用常驻系统托盘，关窗口只是最小化；从托盘菜单可显示主界面、重新加载界面、重启服务、关闭自动化浏览器、打开日志文件、检查更新或退出。
 
-1. 从 [Releases](https://github.com/rockbenben/md-publisher/releases) 下载对应平台的安装包并安装（macOS 未签名，首次打开请右键 →「打开」）。
-2. 启动后首次使用会打开浏览器，逐个平台登录一次。登录态存在本机，之后自动复用。
-3. 在「稿件」里勾选文章，在「平台」里勾选目标，点「发布」。工具逐个平台打开编辑器并填好内容，你检查后各点一次「发布」。
+退出应用或 CLI 会保留自动化浏览器和打开的稿件。需要关闭时，请先保存草稿，再使用「关闭浏览器」。
 
-应用常驻系统托盘，关窗口只是最小化；从托盘菜单可重新加载界面、重启服务、关闭自动化浏览器、打开日志文件或退出。
+如果已有标签页长时间无响应，重新连接可能超时。此时本批次会停止继续连接，后续目标显示「未执行」，不写入失败历史。等浏览器恢复后，先检查已打开的编辑器和草稿箱，再选择需要补填的稿件和平台。
 
 ## 文章格式
 
@@ -82,15 +94,17 @@ tag:
 ![题图](./images/hero.png)
 ```
 
-**封面从哪来：** frontmatter 的 `cover` 优先，否则自动取正文第一张图（webp / gif 会转成 JPEG，超过 5MB 会压缩）。
+**预览和换图**　点击稿件右侧的缩略图或「添加封面」，可从正文图片中挑选、从电脑上传，或粘贴图片直链并预览。点击「恢复原封面」即可撤销。手动封面优先于 `cover` 和正文首图，仅当前页面有效，不修改原文件。
 
-**正文里的图会被移走吗：** 开启「正文去除首图」且未设 `cover` 时，被用作封面的那张图会从正文移除以免重复；一旦显式设置了 `cover`，正文图片原样保留。
+**封面从哪来：** frontmatter 的 `cover` 优先（6 个平台都支持，包括 X），否则自动取正文第一张**独立成行**的图片——`![alt](src)` 独占一行，行内图片不算封面，代码块内的图片语法会跳过（webp / gif 会转成 JPEG，超过 5MB 会压缩）。
+
+**正文默认保留首图。** 写教程时，第一张步骤截图可以同时用作封面，正文里也能看到。想单独指定封面，在文件开头的 frontmatter 中写入 `cover: ./images/cover.png`。如果首图只是题图，想避免重复显示，可开启「正文去除首图」或在命令行路径后加 `--remove-cover-img`。已指定 `cover` 的稿件始终保留正文图片。
 
 代码块里的图片、标题和提示语法都会被识别逻辑跳过，文档中的语法示例原样保留。
 
 ## 项目配置
 
-在文章目录下放一个 `.md-publisher.yml`，统一预设发布参数：
+在文章目录下放一个 `.md-publisher.yml`（或 `.md-publisher.yaml`），统一预设发布参数：
 
 ```yaml
 platforms:
@@ -103,11 +117,11 @@ tag:
   - Markdown
 ```
 
-CLI 和 GUI 都会自动读取并预选其中的平台。`category` / `tag` 仅作为提示输出，不会自动填写——各平台的分类与标签都需要你手动设置。字段详见[使用说明 — 项目配置](usage.md#项目配置)。
+CLI 和 GUI 都会自动读取并预选其中的平台。掘金会按名称匹配 `category` 和 `tag`，稿件中的设置分别优先于项目默认值。字段详见[使用说明 — 项目配置](usage.md#项目配置)。
 
 ## 从源码运行
 
-需要 Node.js（>= 22.13 安装与构建，下限取自 ESLint 与 Vite 的要求，见 `package.json` 的 `engines`）与一个 Chromium 内核浏览器。打包后的桌面应用自带运行时，使用者无需安装 Node。
+需要 Node.js（`^22.13.0 || >=24.0.0`，下限取自 ESLint 与 Vite 的要求，见 `package.json` 的 `engines`）与一个 Chromium 内核浏览器。打包后的桌面应用自带运行时，使用者无需安装 Node。
 
 ```bash
 git clone https://github.com/rockbenben/md-publisher.git
@@ -127,11 +141,11 @@ GUI 前端构建产物已随仓库提供，无需额外构建即可 `npm run gui
 | `PORT` | GUI 服务端口 | `9870` |
 | `HOST` | 监听地址 | `127.0.0.1`（仅本机） |
 | `NO_OPEN` | 设为 `1` 跳过自动打开浏览器 | — |
-| `MDPUB_DATA_DIR` | 设置、登录态与浏览器配置的存放目录 | 仓库根目录 |
+| `MDPUB_DATA_DIR` | 设置、上传暂存（`.uploads/`）、登录态与浏览器配置（`user-data/`）的存放目录 | 仓库根目录 |
 | `CHROME_PATH` | 指定用于自动化的浏览器可执行文件 | 自动探测 |
 | `CDP_PORT` | 浏览器调试端口 | `9322` |
 
-服务只监听本机回环地址，并拒绝非本机 `Origin` 的 API 请求——该接口没有鉴权，能读取文件、发布文章并关闭应用。确有跨机器访问需要时设 `HOST=0.0.0.0`，请仅在可信网络中使用。
+服务默认只监听回环地址；API 会校验 Host、Origin 和浏览器请求来源，写操作还需实例会话令牌。这不是用户登录认证，接口可读取文件并操作已登录的浏览器。不要暴露到公网；仅在可信隔离网络中按需配置 `HOST`。
 
 </details>
 
@@ -140,14 +154,15 @@ GUI 前端构建产物已随仓库提供，无需额外构建即可 `npm run gui
 ## 已知限制
 
 - **平台改版会让自动化失效。** 各平台的选择器依赖其页面结构，改版后可能"报成功但没填进去"。遇到这种情况请提 Issue。
-- **macOS 安装包未签名**，首次打开需要右键 →「打开」，或在「系统设置 → 隐私与安全性」中放行。
+- **安装包可能未签名。** 请从本仓库正式发布页下载并核对校验和。Windows/macOS 可能提示未知发布者；macOS 必要时在「系统设置 → 隐私与安全性」确认来源后放行。
 - **封面裁剪确认在 CLI 里无法关闭。** 该开关只存在于 GUI；命令行一律自动确认裁剪。
-- **分类与标签不会被自动填写。** 配置与 frontmatter 里的值只作提示，各平台需手动选择。
-- **首次使用需要逐个平台登录一次**，工具不会替你保管账号密码。
-- **桌面应用可以向 GitHub 发一次匿名请求检查新版本。** 默认关着：在「设置 → 应用更新」里打开后，每次启动问一次；托盘菜单和设置页里也都能随时手动查一次。不发送任何稿件、路径或账号信息；检查失败时不会打扰你。查到新版也只是告诉你——要不要下载、要不要安装，都由你在弹出来的对话框里自己点，工具不会自己更新。
+- **分类与标签** 目前仅掘金支持自动匹配。找不到同名选项时请手动补充，最后由你点击「确定并发布」。
+- **首次使用需要逐个平台登录一次**，工具不会替你保管账号密码。X Articles 还需目标账号具有长文权限。
+- **Windows 安装版与 Linux AppImage 可以在应用内检查更新。** 启动时检查默认关闭，可在「设置 → 应用更新」开启。托盘和设置页也能手动检查。检查只向 GitHub 发匿名请求，下载和安装均需单独确认。
+- **macOS、Windows 便携版与 Linux DEB/RPM 使用手动更新。** 「检查更新」会提供打开发布页的入口，从那里下载对应平台和架构的新包。这些包型启动时不查询更新。
 
 ## 关于 365 开源计划
 
-[365 开源计划](https://github.com/rockbenben/365opensource) 的第 **#043** 个项目——一个人 + AI，一年 300+ 个开源项目。
+[365 开源计划](https://github.com/rockbenben/365opensource) 的第 **#044** 个项目——一个人 + AI，一年 300+ 个开源项目。
 
 [提交你的需求 →](https://365.aishort.top/) · [Discord](https://discord.gg/PZTQfJ4GjX) · [Telegram](https://t.me/aishort_top)

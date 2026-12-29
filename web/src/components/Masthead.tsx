@@ -1,8 +1,13 @@
-import { GithubOutlined, PoweroffOutlined } from '@ant-design/icons';
-import { motion } from 'motion/react';
+import { GithubOutlined, HistoryOutlined, PoweroffOutlined, SendOutlined, SettingOutlined } from '@ant-design/icons';
 import BrandMark from './BrandMark';
 
-type Tab = 'publish' | 'settings';
+const tabs = [
+  { id: 'publish', label: '发 布', Icon: SendOutlined },
+  { id: 'history', label: '历史记录', Icon: HistoryOutlined },
+  { id: 'settings', label: '设 置', Icon: SettingOutlined },
+] as const;
+
+export type Tab = typeof tabs[number]['id'];
 
 export default function Masthead({
   connected,
@@ -19,47 +24,13 @@ export default function Masthead({
 }) {
   return (
     <header className="masthead">
-      <div className="masthead__top">
-        <div className="masthead__brand">
-          <BrandMark size={52} />
-          <div>
-            <div className="brand__word">md-publisher</div>
-            <div className="brand__tag">一稿多发 · Markdown 多平台发布工具</div>
-          </div>
-        </div>
-
-        <div className="masthead__meta">
-          <span className="meta__date">{today}</span>
-          <span className="meta__sep">·</span>
-          <span className="wire" title="实时连接状态 (SSE)">
-            <span className={`wire__dot${connected ? ' wire__dot--on' : ''}`} />
-            {connected ? '已连接' : '未连接'}
-          </span>
-          <span className="meta__sep">·</span>
-          <a
-            className="meta__link"
-            href="https://github.com/rockbenben/md-publisher"
-            target="_blank"
-            rel="noopener"
-            title="GitHub"
-          >
-            <GithubOutlined />
-          </a>
-          <button className="meta__exit" onClick={onShutdown} title="退出 md-publisher">
-            <PoweroffOutlined /> 退出
-          </button>
-        </div>
+      <div className="masthead__brand">
+        <BrandMark size={36} />
+        <h1 className="brand__word">md-publisher</h1>
       </div>
 
-      <motion.div
-        className="double-rule"
-        initial={{ scaleX: 0, transformOrigin: 'left' }}
-        animate={{ scaleX: 1 }}
-        transition={{ duration: 0.55, ease: [0.16, 1, 0.3, 1] }}
-      />
-
       <nav className="nav" role="tablist" aria-label="主视图切换">
-        {(['publish', 'settings'] as Tab[]).map((t, i, all) => (
+        {tabs.map(({ id: t, label, Icon }, i, all) => (
           <button
             key={t}
             id={`tab-${t}`}
@@ -67,7 +38,7 @@ export default function Masthead({
             aria-selected={tab === t}
             aria-controls={`panel-${t}`}
             // A tablist is a single tab stop; arrows move between its tabs.
-            // Without this both buttons land in the tab order and the pattern
+            // Without this all buttons land in the tab order and the pattern
             // is only half-implemented.
             tabIndex={tab === t ? 0 : -1}
             className={`nav__tab${tab === t ? ' nav__tab--active' : ''}`}
@@ -76,15 +47,37 @@ export default function Masthead({
               const dir = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
               if (!dir) return;
               e.preventDefault();
-              const next = all[(i + dir + all.length) % all.length];
+              const next = all[(i + dir + all.length) % all.length].id;
               onTab(next);
               document.getElementById(`tab-${next}`)?.focus();
             }}
           >
-            {t === 'publish' ? '发 布' : '设 置'}
+            <Icon aria-hidden="true" />
+            {label}
           </button>
         ))}
       </nav>
+
+      <div className="masthead__meta">
+        <span className="meta__date">{today}</span>
+        <span className="wire" title="实时连接状态 (SSE)">
+          <span className={`wire__dot${connected ? ' wire__dot--on' : ''}`} />
+          {connected ? '已连接' : '未连接'}
+        </span>
+        <a
+          className="meta__link"
+          href="https://github.com/rockbenben/md-publisher"
+          target="_blank"
+          rel="noopener"
+          title="GitHub"
+          aria-label="在 GitHub 打开 md-publisher 仓库"
+        >
+          <GithubOutlined />
+        </a>
+        <button className="meta__exit" onClick={onShutdown} title="退出 md-publisher">
+          <PoweroffOutlined /> 退出
+        </button>
+      </div>
     </header>
   );
 }

@@ -12,7 +12,7 @@ export default function SectionLabel({
 }) {
   return (
     <div className="kicker" style={{ marginBottom: 14 }}>
-      <span className="cn">{cn}</span>
+      <h2 className="cn">{cn}</h2>
       <span className="en">{en}</span>
       <span className="kicker__rule" />
       {action}

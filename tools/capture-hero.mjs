@@ -1,7 +1,7 @@
 // One-off capture of the real md-publisher GUI for the README hero image.
-// Launches the packaged main process against a throwaway userData dir that is
-// pre-seeded with sample articles, so the screenshot shows the populated UI
-// rather than the empty state.
+// Launches the Electron app from the repo root against a throwaway userData
+// dir that is pre-seeded with sample articles, so the screenshot shows the
+// populated UI rather than the empty state.
 import { _electron as electron } from 'playwright';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -29,14 +29,16 @@ try {
     env: { ...process.env, PORT: String(port) },
   });
   const page = await app.firstWindow({ timeout: 60000 });
+  await page.waitForURL(`http://127.0.0.1:${port}/**`, { timeout: 60000 });
   await page.waitForLoadState('domcontentloaded', { timeout: 30000 });
 
   // Seed settings AFTER the server is up (it owns settings.json), then reload
   // the SPA so it picks the directory up.
   await page.evaluate(async ({ dir, port }) => {
+    const { token } = await fetch('/api/session').then(r => r.json());
     await fetch(`http://127.0.0.1:${port}/api/settings`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-MDPUB-Session': token },
       body: JSON.stringify({
         articleDir: dir,
         defaultPlatforms: ['sspai', 'zhihu', 'wechat', 'juejin', 'smzdm', 'x'],
@@ -63,9 +65,7 @@ try {
   // Clip to end just after the publish bar: the app scrolls, so a
   // full-viewport shot always ends mid-element, and a half-rendered dark log
   // panel reads as a rendering fault rather than a screenshot.
-  // Do NOT widen the viewport to chase a banner ratio — `.shell` caps the
-  // content at 1080px (+56px padding), so anything past ~1136px only adds
-  // whitespace and pushes the right edge of the UI further from the shot.
+  // Keep the viewport fixed. Wider shots just add margins around .shell.
   await page.screenshot({ path: outPath, clip: { x: 0, y: 0, width: 1400, height: 790 } });
   console.log('wrote', outPath);
 } finally {

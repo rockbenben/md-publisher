@@ -52,12 +52,11 @@ export function safeStringify(a) {
 
 /**
  * Settings keys a client is allowed to write — everything else is dropped.
- * `loginStatus` is intentionally excluded: it is owned by the server's login
- * check (which persists it directly), and the client only ever holds a stale
- * page-load snapshot. Letting clients write it back would clobber a freshly
- * detected login state whenever any unrelated setting is saved.
+ * Login observations are runtime-only. Ignore legacy client loginStatus
+ * values; saving unrelated settings must never restore old session evidence.
  */
-export const ALLOWED_SETTINGS_KEYS = ['articleDir', 'defaultPlatforms', 'chromePath', 'checkUpdates'];
+export const ALLOWED_SETTINGS_KEYS = ['articleDir', 'defaultPlatforms', 'chromePath', 'checkUpdates', 'theme'];
+export const THEME_MODES = ['system', 'light', 'dark'];
 
 /**
  * Merge a client-supplied settings patch onto current settings, whitelisting
@@ -69,6 +68,7 @@ export const ALLOWED_SETTINGS_KEYS = ['articleDir', 'defaultPlatforms', 'chromeP
  */
 export function sanitizeSettings(current, body) {
   const out = { ...current };
+  delete out.loginStatus;
   if (!body || typeof body !== 'object' || Array.isArray(body)) return out;
   for (const key of Object.keys(body)) {
     if (!ALLOWED_SETTINGS_KEYS.includes(key)) continue;
@@ -77,6 +77,7 @@ export function sanitizeSettings(current, body) {
     if (key === 'chromePath' && typeof val !== 'string') continue;
     if (key === 'defaultPlatforms' && !Array.isArray(val)) continue;
     if (key === 'checkUpdates' && typeof val !== 'boolean') continue;
+    if (key === 'theme' && !THEME_MODES.includes(val)) continue;
     out[key] = val;
   }
   return out;

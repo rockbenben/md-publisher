@@ -1,7 +1,9 @@
-// Node.js version check — must run before any imports that might fail
-const [major] = process.versions.node.split('.').map(Number);
-if (major < 18) {
-  console.error(`\n❌ md-publisher 需要 Node.js 18 或更高版本（当前: ${process.version}）`);
+// Node.js version check — keep in sync with package.json "engines" (^22.13.0 || >=24.0.0).
+// Vite 8 and Electron 45 cannot run on older majors, so fail here with a clear message
+// instead of letting an ESM/engine error surface later.
+const [major, minor] = process.versions.node.split('.').map(Number);
+if (!((major === 22 && minor >= 13) || major >= 24)) {
+  console.error(`\n❌ md-publisher 需要 Node.js 22.13+ 或 24+（当前: ${process.version}）`);
   console.error('   请升级 Node.js: https://nodejs.org/\n');
   process.exit(1);
 }
@@ -9,12 +11,20 @@ if (major < 18) {
 import express from 'express';
 import { resolve, dirname, basename, extname, relative, sep, isAbsolute } from 'path';
 import { fileURLToPath } from 'url';
-import { existsSync, readFileSync } from 'fs';
-import { readdir, mkdir, writeFile, unlink, readFile, stat as fsStat, access as fsAccess } from 'fs/promises';
+import { existsSync, readFileSync, renameSync } from 'fs';
+import { readdir, mkdir, writeFile, unlink, readFile, stat as fsStat, access as fsAccess, rename } from 'fs/promises';
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { isIP } from 'node:net';
 import { PLATFORMS } from './config.js';
+import { checkOnePlatform } from './login-status.js';
+import { history } from './history.js';
+import { runJobs } from './run-jobs.js';
+import { checkManuscript } from './preflight.js';
+import { applyCover, coverInfo, listBodyImages, previewCover, saveCover } from './gui-covers.js';
 import { parseArticleString, scanArticleDirAsync, parseArticleAsync, ARTICLE_EXTS, loadProjectConfigAsync } from './parser.js';
-import { closeContext, disconnectContext, setGuiMode, setNoticeHandler, abortLoginWait, getContext, openPage } from './browser.js';
+import { setGuiMode, setNoticeHandler, openPage } from './browser.js';
+import { closeContext, disconnectContext, getContext, newBlankPage } from './browser-connection.js';
 import { isPathWithin, stripAnsi, safeStringify, sanitizeSettings, orderedValidPlatforms, sanitizeUploadFileName } from './gui-utils.js';
 import { attachForkBridge, tokenMatches } from './fork-bridge.js';
 
@@ -24,6 +34,7 @@ import { attachForkBridge, tokenMatches } from './fork-bridge.js';
 // port collision would load a foreign page into the app window (with our
 // preload attached). Unset in CLI/dev, and then /api/handshake stays closed.
 const HANDSHAKE_TOKEN = process.env.MDPUB_TOKEN || '';
+const API_TOKEN = randomBytes(32).toString('hex');
 
 // GUI mode — skip terminal waitForEnter, let user interact via browser
 setGuiMode(true);
@@ -33,10 +44,10 @@ import * as platformPublishers from './platforms/index.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-// Writable data dir. In the packaged Electron app the source runs from inside
-// app.asar / a read-only install dir, so settings & uploads must live in a real
-// writable location (Electron passes userData via MDPUB_DATA_DIR). CLI/dev falls
-// back to the repo root.
+// Writable data dir. A packaged Electron install can be read-only (Program Files
+// on Windows, /Applications for non-admin macOS users), so settings & uploads
+// must live in a real writable location (Electron passes userData via
+// MDPUB_DATA_DIR). CLI/dev falls back to the repo root.
 const DATA_DIR = process.env.MDPUB_DATA_DIR || resolve(__dirname, '..');
 
 // --- Settings persistence ---
@@ -46,11 +57,31 @@ const UPLOAD_DIR = resolve(DATA_DIR, '.uploads');
 // `checkUpdates` is the opt-in for the background update check the main
 // process runs at startup. Off by default: the app makes no request at all
 // until the user asks for it in Settings.
-const DEFAULT_SETTINGS = { articleDir: '', defaultPlatforms: ['sspai', 'zhihu', 'wechat'], checkUpdates: false };
+const DEFAULT_SETTINGS = { articleDir: '', defaultPlatforms: ['sspai', 'zhihu', 'wechat'], checkUpdates: false, theme: 'system' };
 
 // Memory cache — avoids readFileSync on every request
 let _settingsCache = null;
 
+// A settings.json that exists but cannot be used (bad JSON, wrong shape, or
+// unreadable) must not be silently replaced by defaults on the next autosave:
+// the theme toggle or the debounced platform save would then overwrite the
+// user's only copy with defaults. Move the broken file aside first so it stays
+// recoverable, and say where it went in the log.
+function backupCorruptSettings(reason) {
+  // Empty when the rename failed (e.g. the file is locked): the log line then
+  // just says defaults were used, without claiming a backup exists.
+  let backup = '';
+  try {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    backup = `${SETTINGS_FILE}.corrupt-${stamp}`;
+    renameSync(SETTINGS_FILE, backup);
+  } catch {
+    /* leave backup empty */
+  }
+  origError(backup
+    ? `⚠ settings.json ${reason}，原文件已另存为 ${backup}，本次使用默认设置`
+    : `⚠ settings.json ${reason}，本次使用默认设置`);
+}
 function loadSettings() {
   if (!_settingsCache) {
     try {
@@ -59,14 +90,16 @@ function loadSettings() {
         const parsed = JSON.parse(raw);
         // Validate structure — must be a plain object
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          origError('⚠ settings.json 格式异常，已重置为默认设置');
+          backupCorruptSettings('格式异常');
           _settingsCache = { ...DEFAULT_SETTINGS };
         } else {
           _settingsCache = { ...DEFAULT_SETTINGS, ...parsed };
+          delete _settingsCache.loginStatus; // legacy observation, not a current session
         }
       }
     } catch (err) {
-      origError(`⚠ settings.json 读取失败: ${err.message}，使用默认设置`);
+      if (existsSync(SETTINGS_FILE)) backupCorruptSettings(`读取失败（${err.message}）`);
+      else origError(`⚠ settings.json 读取失败: ${err.message}，使用默认设置`);
     }
     if (!_settingsCache) _settingsCache = { ...DEFAULT_SETTINGS };
   }
@@ -75,22 +108,25 @@ function loadSettings() {
 }
 
 async function saveSettings(settings) {
+  // Write-then-rename: a direct writeFile truncates in place, so a crash or
+  // power loss mid-write leaves a half-written settings.json that fails to
+  // parse on the next start. Renaming a fully written temp file over the
+  // target is atomic on the same volume.
+  const tmpFile = `${SETTINGS_FILE}.tmp`;
   try {
-    await writeFile(SETTINGS_FILE, JSON.stringify(settings, null, 2), 'utf-8');
+    await writeFile(tmpFile, JSON.stringify(settings, null, 2), 'utf-8');
+    await rename(tmpFile, SETTINGS_FILE);
     _settingsCache = { ...settings }; // Update cache on successful write
   } catch (err) {
     _settingsCache = null; // Invalidate cache on write failure
+    unlink(tmpFile).catch(() => {});
     origError(`⚠ settings.json 保存失败: ${err.message}`);
     throw err;
   }
 }
 
-// Serialize settings writes. Both the settings route and the login-status
-// persist do read-modify-write on the whole settings object; running them
-// concurrently let the later writer clobber the other's field with a stale
-// snapshot. Chaining ensures each mutator reads the freshest cache (updated by
-// the prior saveSettings) inside its own turn. The tail swallows rejections so
-// one failed write can't wedge the chain.
+// Serialize independent settings writes (theme, paths and platform selection).
+// Every mutator reads the latest cache; failed writes do not wedge the chain.
 // Contract: `mutator(settings)` returns the full settings object to persist.
 let _settingsTail = Promise.resolve();
 function updateSettings(mutator) {
@@ -166,100 +202,52 @@ console.error = (...args) => {
 // --- Publishing state ---
 // `isPublishing` is the real lock: /api/publish sets it synchronously before any
 // await, so a second request cannot slip past while the first is still parsing.
-// publishArticles' try/finally guarantees it is cleared again.
+// All exits go through finishTask, including validation failures.
 let isPublishing = false;
 let publishAbort = null; // AbortController for current publish task
 
-async function publishArticles(articles, platformIds, options = {}, signal = null) {
-  // isPublishing is already set by the caller (route handler) to prevent race conditions
-  const allResults = [];
-  let cancelled = false;
-  // A platform whose login timed out will not recover during this run. Waiting
-  // five minutes again for every later article turns a big batch into hours.
-  const loginFailed = new Set();
+// Retain one task in memory. A reconnect only reads it, never starts work.
+/** @type {import('./publish.js').PublishSnapshot | null} */
+let task = null;
+function beginTask() {
+  isPublishing = true;
+  publishAbort = new AbortController();
+  task = { taskId: randomBytes(12).toString('hex'), state: 'running', progress: null, targets: [] };
+  broadcast('status', { publishing: true });
+  broadcast('snapshot', task);
+}
 
-  try {
-    for (let i = 0; i < articles.length; i++) {
-      if (signal?.aborted) { cancelled = true; broadcast('cancelled', {}); break; }
-
-      const article = articles[i];
-
-      broadcast('progress', {
-        articleIndex: i,
-        articleCount: articles.length,
-        title: article.meta.title || basename(article.filePath, extname(article.filePath)),
-      });
-
-      for (const platformId of platformIds) {
-        if (signal?.aborted) { cancelled = true; broadcast('cancelled', {}); break; }
-
-        const publishFn = platformPublishers[platformId];
-        if (!publishFn) continue;
-        if (loginFailed.has(platformId)) {
-          allResults.push({
-            success: false,
-            platform: PLATFORMS[platformId].name,
-            message: '登录未完成，本次已跳过',
-          });
-          continue;
-        }
-
-        broadcast('platform', {
-          articleIndex: i,
-          platform: platformId,
-          name: PLATFORMS[platformId].name,
-          status: 'running',
-        });
-
-        try {
-          const result = await publishFn(article, options);
-          allResults.push(result);
-          broadcast('platform', {
-            articleIndex: i,
-            platform: platformId,
-            name: PLATFORMS[platformId].name,
-            status: result.success ? 'done' : 'error',
-            result,
-          });
-        } catch (error) {
-          // A cancel interrupts the platform's own wait (e.g. login). Don't
-          // stamp it as a failure: the user asked it to stop, and the cancelled
-          // toast is the truthful account.
-          if (signal?.aborted) {
-            cancelled = true;
-            broadcast('cancelled', {});
-            break;
-          }
-          if (error?.code === 'LOGIN_REQUIRED' && !loginFailed.has(platformId)) {
-            loginFailed.add(platformId);
-            console.log(`⚠ ${PLATFORMS[platformId].name} 登录未完成，本次运行将跳过该平台剩余稿件`);
-          }
-          const result = {
-            success: false,
-            platform: PLATFORMS[platformId].name,
-            message: error?.message || String(error),
-          };
-          allResults.push(result);
-          broadcast('platform', {
-            articleIndex: i,
-            platform: platformId,
-            name: PLATFORMS[platformId].name,
-            status: 'error',
-            result,
-          });
-        }
-      }
-
-      if (cancelled) break;
+function taskEvent(event, data) {
+  if (event === 'progress') task.progress = data;
+  if (event === 'platform') {
+    data = { ...data, at: Date.now() };
+    // Jobs are serial. Skipped pairs can arrive without a running event.
+    const previous = task.targets.at(-1);
+    if (previous?.articleIndex === data.articleIndex && previous.platform === data.platform) {
+      task.targets.pop();
     }
-
-    if (!cancelled) broadcast('done', { results: allResults });
-  } finally {
-    isPublishing = false;
-    broadcast('status', { publishing: false });
+    task.targets.push(data);
   }
+  broadcast(event, data);
+}
 
-  return allResults;
+function finishTask(state) {
+  isPublishing = false;
+  publishAbort = null;
+  task.state = state;
+  task.targets = task.targets.filter(t => t.status !== 'running');
+  broadcast('snapshot', task);
+  broadcast('status', { publishing: false });
+}
+
+async function publishArticles(jobs, signal) {
+  try {
+    await runJobs(jobs, { signal, emit: taskEvent });
+  } catch (err) {
+    finishTask('error');
+    throw err;
+  }
+  finishTask(signal.aborted ? 'cancelled' : 'done');
 }
 
 // Content-Security-Policy for the SPA.
@@ -288,7 +276,6 @@ const CSP = [
 // being buffered entirely in memory.
 const MAX_BODY_MB = 50;
 const app = express();
-app.use(express.json({ limit: `${MAX_BODY_MB}mb` }));
 app.use(express.static(resolve(__dirname, 'public'), {
   etag: false,
   lastModified: false,
@@ -301,33 +288,44 @@ app.use(express.static(resolve(__dirname, 'public'), {
 // asyncHandler wraps routes to forward async rejections to the error middleware
 const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
-// --- Cross-origin guard for the API ---
-// This API has no auth: it can browse the filesystem, publish drafts, drive the
-// logged-in Chrome and shut the app down. Even bound to loopback, any page the
-// user visits can fire a "simple" cross-origin POST (`mode:'no-cors'`, no
-// preflight) at http://127.0.0.1:9870/api/shutdown and the browser will happily
-// deliver it. Browsers always attach Origin to such requests, so rejecting
-// non-local origins closes that drive-by hole. Requests with no Origin (curl,
-// the Electron main process, a health probe) are same-machine and pass through.
-const LOCAL_ORIGINS = new Set([
-  '127.0.0.1', 'localhost', '[::1]', '::1',
-]);
-function isLocalOrigin(origin) {
+// The GUI API can drive a logged-in browser. Even another localhost port
+// is a different origin; loopback alone is not authorization.
+const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+function requestOrigin(req) {
   try {
-    const { hostname } = new URL(origin);
-    return LOCAL_ORIGINS.has(hostname.toLowerCase());
-  } catch {
-    return false;
-  }
+    const target = new URL(`http://${req.headers.host || ''}`);
+    if (target.username || target.password || target.pathname !== '/' || target.search || target.hash) return null;
+    if (Number(target.port || 80) !== PORT) return null;
+    const host = target.hostname;
+    const wildcard = HOST === '0.0.0.0' || HOST === '::';
+    const allowed = LOCAL_HOSTS.has(host) || host === HOST
+      || (wildcard && isIP(host.replace(/^\[|\]$/g, '')));
+    return allowed ? target.origin : null;
+  } catch { return null; }
 }
 app.use('/api', (req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  res.set('Cross-Origin-Resource-Policy', 'same-origin');
+  res.set('X-Content-Type-Options', 'nosniff');
+  const target = requestOrigin(req);
   const origin = req.headers.origin;
-  if (origin && !isLocalOrigin(origin)) {
-    origError(`⚠ 拒绝跨源请求: ${req.method} ${req.originalUrl} (Origin: ${origin})`);
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (!target || (origin && origin !== target)
+      || (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none')) {
     return res.status(403).json({ error: '拒绝跨源请求' });
+  }
+  if (!['GET', 'HEAD'].includes(req.method)
+      && !tokenMatches(req.headers['x-mdpub-session'], API_TOKEN)
+      && !tokenMatches(req.headers['x-mdpub-token'], HANDSHAKE_TOKEN)) {
+    return res.status(403).json({ error: '请求会话无效，请刷新应用后重试' });
   }
   next();
 });
+app.use(express.json({ limit: `${MAX_BODY_MB}mb` }));
+
+// Only same-origin clients can read the instance's mutation token. It is
+// deliberately separate from the Electron main/server handshake secret.
+app.get('/api/session', (_req, res) => res.json({ token: API_TOKEN }));
 
 // GET /api/handshake — identity probe for the Electron main process.
 // Answers 404 to everyone who cannot present MDPUB_TOKEN, so it distinguishes
@@ -380,7 +378,13 @@ app.get('/api/articles', asyncHandler(async (req, res) => {
   const absDir = resolve(dir);
 
   try {
-    await fsAccess(absDir);
+    const st = await fsStat(absDir);
+    // A path that exists but is a file (someone pasted an article path into
+    // 「默认稿件目录」) scanned as an empty directory: the UI said 设置已保存 and
+    // 「该目录下没有稿件文件」, which reads as "your folder is empty".
+    if (!st.isDirectory()) {
+      return res.json({ articles: [], error: `该路径不是目录: ${absDir}` });
+    }
   } catch {
     return res.json({ articles: [], error: `目录不存在: ${absDir}` });
   }
@@ -402,7 +406,7 @@ app.get('/api/articles', asyncHandler(async (req, res) => {
           title: a.meta.title || basename(a.filePath, ext),
           description: a.meta.description || '',
           date: a.meta.date || '',
-          cover: a.meta.cover || '',
+          ...coverInfo(a),
           filePath: a.filePath,
           fileName: basename(a.filePath),
           relativePath: rel && !rel.startsWith('..') && !isAbsolute(rel)
@@ -458,7 +462,7 @@ app.post('/api/articles/parse', asyncHandler(async (req, res) => {
           title: a.meta.title || basename(a.filePath, ext),
           description: a.meta.description || '',
           date: a.meta.date || '',
-          cover: a.meta.cover || '',
+          ...coverInfo(a),
           filePath: a.filePath,
           fileName: basename(a.filePath),
           manual: true,
@@ -477,7 +481,7 @@ app.post('/api/articles/parse', asyncHandler(async (req, res) => {
         title: article.meta.title || basename(absPath, ext),
         description: article.meta.description || '',
         date: article.meta.date || '',
-        cover: article.meta.cover || '',
+        ...coverInfo(article),
         filePath: absPath,
         fileName: basename(absPath),
         manual: true,
@@ -557,7 +561,7 @@ app.post('/api/articles/upload', asyncHandler(async (req, res) => {
         title: article.meta.title || basename(tmpPath, ext),
         description: article.meta.description || '',
         date: article.meta.date || '',
-        cover: article.meta.cover || '',
+        ...coverInfo(article),
         filePath: tmpPath,
         fileName: f.name,
         manual: true,
@@ -600,10 +604,86 @@ app.get('/api/browse-dir', asyncHandler(async (req, res) => {
   }
 }));
 
+app.post('/api/covers/images', asyncHandler(async (req, res) => {
+  const images = await listBodyImages(req.body?.filePath).catch(() => null);
+  if (!images) return res.status(400).json({ error: '无法读取稿件，请刷新列表后重试' });
+  res.json(images);
+}));
+
+app.post('/api/covers/preview', asyncHandler(async (req, res) => {
+  const image = await previewCover(req.body?.filePath, req.body?.bodySrc).catch(() => null);
+  if (!image) return res.status(404).json({ error: '无法预览本地封面' });
+  res.set('Cache-Control', 'no-store').type('image/' + image.type).send(image.bytes);
+}));
+
+app.post('/api/covers/upload', express.raw({ type: 'application/octet-stream', limit: '20mb' }), asyncHandler(async (req, res) => {
+  const id = await saveCover(UPLOAD_DIR, req.body);
+  if (!id) return res.status(400).json({ error: '请选择 JPG、PNG、GIF 或 WebP 图片' });
+  res.json({ id });
+}));
+
+async function loadPublishArticle(fp, overrides) {
+  const article = await parseArticleAsync(fp);
+  if (overrides && Object.hasOwn(overrides, fp)) await applyCover(article, UPLOAD_DIR, overrides[fp]);
+  return article;
+}
+
+// An explicit dry run: no publish lock, browser, login probe or platform request.
+app.post('/api/preflight', asyncHandler(async (req, res) => {
+  const { filePaths, coverOverrides, removeCoverImg } = req.body || {};
+  if (!Array.isArray(filePaths) || !filePaths.length
+    || !filePaths.every(fp => typeof fp === 'string' && ARTICLE_EXTS.has(extname(fp).toLowerCase()))) {
+    return res.status(400).json({ error: '请选择有效的稿件文件' });
+  }
+  const reports = [];
+  for (const filePath of filePaths) {
+    try {
+      const article = await loadPublishArticle(filePath, coverOverrides);
+      reports.push({ filePath, ...await checkManuscript(article, removeCoverImg === true) });
+    } catch (err) {
+      reports.push({ filePath, title: basename(filePath), local: 0, remote: 0, notes: [err.message] });
+    }
+  }
+  res.json(reports);
+}));
+
+app.get('/api/history', (_req, res) => {
+  res.set('Cache-Control', 'no-store').json(history.list());
+});
+
+app.post('/api/history/clear', (_req, res) => {
+  if (isPublishing) return res.status(409).json({ error: '请等待填写结束再清空记录' });
+  history.clear();
+  task = null;
+  res.json({ ok: true });
+});
+
+function startQueue(res, jobs) {
+  res.json({ status: 'started', taskId: task.taskId, articleCount: jobs.length, platformCount: new Set(jobs.flatMap(job => job.platformIds)).size });
+  publishArticles(jobs, publishAbort.signal).catch(err => {
+    broadcast('app-error', { message: err?.message || String(err) });
+  });
+}
+
+app.post('/api/history/retry', (req, res) => {
+  if (isPublishing || isCheckingLogin) return res.status(409).json({ error: '请等待当前任务完成' });
+  let jobs;
+  try {
+    jobs = history.retryJobs(req.body?.ids, req.body?.confirmNewDraft);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+  // Each history row is exactly one target. A cross-product would repeat
+  // successful editors from the original batch.
+  beginTask();
+  startQueue(res, jobs);
+});
+
 // POST /api/publish — start publishing
 app.post('/api/publish', asyncHandler(async (req, res) => {
   const { filePaths, platforms, category, tag, autoCover, removeCoverImg } = req.body;
 
+  if (isCheckingLogin) return res.status(409).json({ error: '正在检测登录，请稍候' });
   if (isPublishing) {
     return res.status(409).json({ error: '已有发布任务正在进行' });
   }
@@ -627,49 +707,47 @@ app.post('/api/publish', asyncHandler(async (req, res) => {
   // Lock BEFORE async parsing to prevent concurrent requests slipping through.
   // Create the AbortController synchronously here too, so a cancel request that
   // arrives during the parse window below can actually abort the task.
-  isPublishing = true;
-  publishAbort = new AbortController();
-  broadcast('status', { publishing: true });
+  beginTask();
 
   // Parse articles (async to avoid blocking event loop) — collect ALL errors before aborting
-  const articles = [];
+  const jobs = [];
   const parseErrors = [];
-  for (const fp of filePaths) {
+  for (const fp of new Set(filePaths)) {
+    if (publishAbort.signal.aborted) break;
     try {
-      articles.push(await parseArticleAsync(fp));
+      const article = await loadPublishArticle(fp, req.body.coverOverrides);
+      const coverOverride = req.body.coverOverrides?.[fp];
+      jobs.push({ article, filePath: article.filePath, platformIds: validPlatformIds, options: {
+        category, tag, autoCover: autoCover === true, removeCoverImg: removeCoverImg === true, coverOverride,
+      } });
     } catch (err) {
       parseErrors.push(`${basename(fp)}: ${err.message}`);
     }
   }
-  if (parseErrors.length > 0) {
-    isPublishing = false;
-    publishAbort = null;
+  if (parseErrors.length > 0 && !publishAbort.signal.aborted) {
+    finishTask('error');
     const errMsg = `解析文件失败:\n${parseErrors.join('\n')}`;
-    broadcast('status', { publishing: false });
     broadcast('app-error', { message: errMsg });
     return res.status(400).json({ error: errMsg });
   }
 
   // Cancelled while parsing — bail out before launching the publish task
   if (publishAbort.signal.aborted) {
-    isPublishing = false;
-    publishAbort = null;
     broadcast('cancelled', {});
-    broadcast('status', { publishing: false });
+    finishTask('cancelled');
     return res.json({ status: 'cancelled' });
   }
 
-  // Respond immediately — actual publishing happens async
-  res.json({ status: 'started', articleCount: articles.length, platformCount: validPlatformIds.length });
-
-  // Run publishing in the background. No promise handle is kept: the lock is
-  // `isPublishing` (reset by publishArticles' try/finally), and the .catch()
-  // below means an un-awaited rejection can never escape.
-  publishArticles(articles, validPlatformIds, { category, tag, autoCover: autoCover === true, removeCoverImg: !!removeCoverImg }, publishAbort.signal)
-    .catch((err) => {
-      broadcast('app-error', { message: err?.message || String(err) });
-    })
-    .finally(() => { publishAbort = null; });
+  if (req.body.allowDuplicates !== true) {
+    let duplicates = [];
+    try { duplicates = history.duplicates(jobs); }
+    catch (err) { console.error('⚠ 无法检查历史记录：' + err.message); }
+    if (duplicates.length) {
+      finishTask('cancelled');
+      return res.json({ status: 'duplicates', duplicates });
+    }
+  }
+  startQueue(res, jobs);
 }));
 
 // POST /api/cancel-publish — cancel the current publish task
@@ -677,9 +755,11 @@ app.post('/api/cancel-publish', (req, res) => {
   if (!isPublishing || !publishAbort) {
     return res.status(400).json({ error: '没有正在进行的发布任务' });
   }
-  // The publish signal is only checked between platforms. A login wait can
-  // last up to five minutes, so interrupt that wait directly as well.
-  abortLoginWait();
+  if (req.body?.taskId !== task.taskId) {
+    return res.status(409).json({ error: '填写任务已变化，请检查当前任务' });
+  }
+  task.state = 'cancelling';
+  broadcast('snapshot', task);
   publishAbort.abort();
   res.json({ ok: true });
 });
@@ -690,6 +770,7 @@ let keptOpenPages = []; // Pages kept open for unlogged platforms (cleaned up on
 
 // POST /api/close-browser — close Playwright browser
 app.post('/api/close-browser', asyncHandler(async (req, res) => {
+  if (isCheckingLogin) return res.status(409).json({ error: '正在检测登录，请稍候' });
   if (isPublishing) {
     // Closing the shared context mid-publish would tear down the pages the
     // automation is driving, failing every remaining platform. Block it,
@@ -699,6 +780,7 @@ app.post('/api/close-browser', asyncHandler(async (req, res) => {
   try {
     keptOpenPages = [];
     await closeContext();
+    for (const id of Object.keys(PLATFORMS)) invalidateLogin(id);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -707,84 +789,51 @@ app.post('/api/close-browser', asyncHandler(async (req, res) => {
 
 // POST /api/open-platform — open a platform in the Playwright browser
 app.post('/api/open-platform', asyncHandler(async (req, res) => {
+  if (isCheckingLogin || isPublishing) return res.status(409).json({ error: '请等待当前任务完成' });
   const { platform } = req.body || {};
   const cfg = PLATFORMS[platform];
   if (!cfg) return res.status(400).json({ error: '未知平台' });
   const url = cfg.checkUrl || cfg.url;
   try {
     await openPage(url);
+    invalidateLogin(platform);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 }));
 
-async function checkOnePlatform(page, config) {
-  const checkUrl = config.checkUrl || config.url;
-  const checkSel = config.checkSelector || config.loggedInSelector;
-  try {
-    // Skip goto if already navigating to the right URL (pre-navigated by CDP/window.open)
-    if (!page.url().startsWith(checkUrl)) {
-      await page.goto(checkUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
-    } else {
-      await page.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
-    }
-
-    // Quick check — use a short timeout; logged-in elements render fast
-    const el = checkSel
-      ? await page.waitForSelector(checkSel, { timeout: 3000 }).catch(() => null)
-      : null;
-
-    if (!el) return { loggedIn: false };
-
-    // Try to get username
-    let username = '';
-    // Method 1: usernameJs — evaluate JS expression (for img alt, etc.)
-    if (config.usernameJs) {
-      username = await page.evaluate(config.usernameJs).catch(() => '') || '';
-      username = username.trim();
-    }
-    // Method 2: usernameSelector — get textContent
-    if (!username && config.usernameSelector) {
-      const nameEl = await page.$(config.usernameSelector);
-      if (nameEl) username = ((await nameEl.textContent()) || '').trim();
-    }
-    // Fallback: try text from the matched element itself
-    if (!username && el) {
-      const text = ((await el.textContent()) || '').trim();
-      if (text && text.length < 30) username = text;
-    }
-
-    return { loggedIn: true, username };
-  } catch {
-    return { loggedIn: false };
-  }
-}
-
 async function checkAllLoginStatus() {
   if (isCheckingLogin) return;
   isCheckingLogin = true;
   broadcast('login-check', { status: 'start' });
+  const entries = Object.entries(PLATFORMS).filter(([, p]) => !p.hidden);
+  for (const [id] of entries) invalidateLogin(id);
 
   try {
     let ctx;
     try {
       ctx = await getContext();
     } catch (err) {
+      for (const [id] of entries) {
+        const result = { loggedIn: null, reason: 'page-error', checkedAt: Date.now() };
+        lastLoginResults[id] = result;
+        broadcast('login-status', { id, ...result });
+      }
       broadcast('app-error', { message: `浏览器加载失败，无法检查登录状态: ${err.message}` });
       return;
     }
 
-    // Close pages kept open from previous check to prevent tab accumulation
-    await Promise.all(keptOpenPages.map(p => p.close().catch(() => {})));
+    // A login tab may have been taken over for editing. Never close it after navigation.
+    await Promise.all(keptOpenPages.map(({ page, url }) =>
+      page.url() === url && !page.isClosed() ? page.close().catch(() => {}) : undefined));
     keptOpenPages = [];
 
-    const entries = Object.entries(PLATFORMS).filter(([, p]) => !p.hidden);
     const checkPages = [];
 
     // Open check pages as new tabs in the same window
     for (let i = 0; i < entries.length; i++) {
-      try { checkPages.push(await ctx.newPage()); } catch { break; }
+      try { checkPages.push(await newBlankPage(ctx)); } catch { break; }
     }
 
     // Navigate and check all platforms in parallel — fast
@@ -792,7 +841,7 @@ async function checkAllLoginStatus() {
       entries.map(async ([id, config], i) => {
         let result;
         if (i >= checkPages.length) {
-          result = { loggedIn: false };
+          result = { loggedIn: null, reason: 'page-error', checkedAt: Date.now() };
         } else {
           result = await checkOnePlatform(checkPages[i], config);
         }
@@ -809,23 +858,13 @@ async function checkAllLoginStatus() {
         if (lastLoginResults[id]?.loggedIn) {
           await checkPages[i].close().catch(() => {});
         } else {
-          newKeptOpen.push(checkPages[i]);
+          const page = checkPages[i];
+          newKeptOpen.push({ page, url: page.url() });
         }
       })
     );
     keptOpenPages = newKeptOpen;
 
-    // Persist login status to settings so it survives restarts
-    try {
-      await updateSettings((s) => {
-        s.loginStatus = {};
-        for (const [id] of entries) {
-          const evt = lastLoginResults[id];
-          if (evt) s.loginStatus[id] = evt;
-        }
-        return s;
-      });
-    } catch { /* ignore save errors */ }
   } finally {
     isCheckingLogin = false;
     broadcast('login-check', { status: 'done' });
@@ -834,6 +873,11 @@ async function checkAllLoginStatus() {
 
 // Cache of latest login results (populated by broadcast calls above)
 const lastLoginResults = {};
+function invalidateLogin(id) {
+  const result = { loggedIn: null, reason: 'unchecked', checkedAt: Date.now() };
+  lastLoginResults[id] = result;
+  broadcast('login-status', { id, ...result });
+}
 
 // POST /api/check-login — trigger login status check (results streamed via SSE)
 app.post('/api/check-login', (req, res) => {
@@ -854,16 +898,16 @@ app.post('/api/shutdown', (req, res) => {
   res.json({ success: true });
   // Under Electron (forked): ask the main process to quit the WHOLE app —
   // self-exiting here would just trip the supervisor into respawning us.
-  // Main will send back a 'shutdown' that closes Chrome and exits this server.
+  // Main will send back a 'shutdown' that disconnects from Chrome and exits this server.
   if (process.parentPort) {
     origLog('\n📮 收到退出请求，正在退出应用...');
     process.parentPort.postMessage({ type: 'request-quit' });
     return;
   }
-  // Standalone / CLI: exit ourselves. Force-exit after 2s (closeContext can hang).
+  // Standalone / CLI: exit ourselves. Force-exit after 2s (a connection can still be pending).
   origLog('\n📮 md-publisher 正在关闭...');
   setTimeout(() => process.exit(0), 2000);
-  closeContext().catch(() => {}).finally(() => process.exit(0));
+  disconnectContext().catch(() => {}).finally(() => process.exit(0));
 });
 
 // GET /api/events — SSE stream
@@ -877,11 +921,11 @@ app.get('/api/events', (req, res) => {
   res.write(`event: connected\ndata: ${JSON.stringify({ time: Date.now() })}\n\n`);
   // Send current state so reconnecting clients can sync
   res.write(`event: status\ndata: ${JSON.stringify({ publishing: isPublishing })}\n\n`);
-  // Send cached login status (from memory or settings) so reconnecting clients see it immediately
-  const cachedLogin = Object.keys(lastLoginResults).length > 0
-    ? lastLoginResults
-    : (loadSettings().loginStatus || {});
-  for (const [id, result] of Object.entries(cachedLogin)) {
+  if (task) res.write('event: snapshot\ndata: ' + JSON.stringify(task) + '\n\n');
+  // Never restore a historical session as proof of current authentication.
+  res.write(`event: login-check\ndata: ${JSON.stringify({ status: isCheckingLogin ? 'start' : 'done' })}\n\n`);
+  for (const id of Object.keys(PLATFORMS)) {
+    const result = lastLoginResults[id] || { loggedIn: null, reason: 'unchecked' };
     res.write(`event: login-status\ndata: ${JSON.stringify({ id, ...result })}\n\n`);
   }
   if (lastLoginWait) {
@@ -911,7 +955,7 @@ app.use((err, req, res, _next) => {
   if (err?.type === 'entity.too.large' || err?.status === 413) {
     origError(`⚠ 请求体超出限制: ${req.method} ${req.originalUrl}`);
     if (!res.headersSent) {
-      res.status(413).json({ error: `上传内容过大（单次请求上限 ${MAX_BODY_MB}MB，请分批添加）` });
+      res.status(413).json({ error: `上传内容过大（单次请求上限 ${req.path === '/api/covers/upload' ? 20 : MAX_BODY_MB}MB，请分批添加）` });
     }
     return;
   }
@@ -935,9 +979,9 @@ function openBrowser(url) {
 // --- Start server ---
 const PORT = Number(process.env.PORT) || 9870;
 
-// Bind to loopback only. This API has no auth and can browse the whole
-// filesystem (/api/browse-dir), publish drafts, upload files and shut the app
-// down — listening on 0.0.0.0 hands all of that to every machine on the LAN.
+// Bind to loopback by default. The API can browse files, fill drafts and
+// shut down the app. The per-instance token prevents cross-origin writes,
+// but is not user authentication: binding to LAN exposes it to LAN clients.
 // HOST is an explicit opt-in for anyone who really wants LAN access (e.g.
 // HOST=0.0.0.0); the default stays local.
 const HOST = process.env.HOST || '127.0.0.1';
@@ -956,7 +1000,7 @@ const server = app.listen(PORT, HOST, () => {
   }
 
   // When launched as an Electron utilityProcess child, tell the main process
-  // we're up and accept a shutdown request (quit Chrome, then exit).
+  // we're up and accept a shutdown request (preserve open drafts).
   attachForkBridge({
     parentPort: process.parentPort,
     port: PORT,
@@ -967,7 +1011,7 @@ const server = app.listen(PORT, HOST, () => {
       sseClients.clear();
       server.close();
       const forceExit = setTimeout(() => process.exit(0), 3000);
-      closeContext().catch(() => {}).finally(() => { clearTimeout(forceExit); process.exit(0); });
+      disconnectContext().catch(() => {}).finally(() => { clearTimeout(forceExit); process.exit(0); });
     },
   });
 });

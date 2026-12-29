@@ -70,7 +70,7 @@ export default function TheWire({
           </button>
         }
       />
-      <div className="wire-panel">
+      <div className={logs.length ? 'wire-panel' : 'wire-panel wire-panel--idle'}>
         <div className="wire-panel__rail" aria-hidden />
         {/* aria-live="off" on purpose: a publish run pushes hundreds of lines in
             a few minutes and every one would be announced, burying whatever the
@@ -78,7 +78,7 @@ export default function TheWire({
             toasts, so this stays a transcript to read on demand. */}
         <div className="wire-panel__body" ref={bodyRef} onScroll={onScroll} role="log" aria-label="发布日志" aria-live="off">
           {logs.length === 0 ? (
-            <div className="wire-panel__idle">暂无日志 · 发布过程会实时显示在这里</div>
+            <div className="wire-panel__idle">开始填写后，这里会显示运行日志</div>
           ) : (
             logs.map((l) => (
               <div key={l.id} className={`wire-line${l.level === 'error' ? ' wire-line--err' : ''}`}>

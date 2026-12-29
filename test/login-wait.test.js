@@ -1,8 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+import { PLATFORMS } from '../src/config.js';
 import { setGuiMode, waitForLogin } from '../src/browser.js';
 
 setGuiMode(true);
+
+test('SSPAI recognizes the title textarea on the write page without an account header', async t => {
+  const browser = await chromium.launch({ channel: 'chrome' }).catch(err => {
+    if (!/not found|doesn.t exist/i.test(err.message)) throw err;
+  });
+  if (!browser) return t.skip('Chrome not installed');
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent('<textarea placeholder="请输入标题..."></textarea><div class="ck-editor__editable"></div>');
+  assert.ok(await page.locator(PLATFORMS.sspai.loggedInSelector).first().isVisible());
+  assert.equal(await page.locator(PLATFORMS.sspai.checkSelector).count(), 0);
+});
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 const platform = { name: '测试平台', loggedInSelector: '.logged-in' };

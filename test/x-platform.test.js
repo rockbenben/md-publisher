@@ -1,65 +1,46 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeHeadings, parseSegments, sniffImageExt } from '../src/platforms/x.js';
+import { resolve } from 'node:path';
+import { normalizeHeadings, parseSegments, replaceMarkers, selectCoverImage, sniffImageExt } from '../src/platforms/x.js';
 
-// The X platform's pure content helpers. The block-rearrangement replica below
-// guards `replaceMarkers`, which runs inside the browser via page.evaluate and
-// therefore cannot be imported directly.
-
-/**
- * Pure replica of the block-rearrangement algorithm inside x.js `replaceMarkers`
- * (which runs in the browser via page.evaluate and can't be imported directly).
- * Kept byte-faithful to the real loop so it guards the algorithm's correctness:
- *  - all-success must equal the old ordinal behaviour (no regression),
- *  - a failed image in the middle must NOT shift later images,
- *  - a failed image must leave no leftover marker block.
- *
- * blocks: [{ type:'text'|'img'|'code'|'media'|'other', num?, id }]
- *   media blocks appear at the end in DraftJS order (first uploaded ends last).
- * uploadedMarkers: image marker numbers that produced a media block, in upload order.
- * Returns { ids: newBlockIds, movedImages, movedCode, droppedImages }.
- */
-function rearrange(blocks, uploadedMarkers, codeAtomicCount) {
-  const imgMarkers = new Set();
-  const imgMarkerNum = new Map();
-  const codeMarkers = new Set();
-  const mediaBlocks = [];
-  blocks.forEach((b, i) => {
-    if (b.type === 'img') { imgMarkers.add(i); imgMarkerNum.set(i, b.num); }
-    else if (b.type === 'code') codeMarkers.add(i);
-    else if (b.type === 'media') mediaBlocks.push({ index: i, block: b.id });
-  });
-  const codeAtomics = Array.from({ length: codeAtomicCount }, (_, j) => `CODE_ATOMIC_${j}`);
-
-  if (mediaBlocks.length > 1) mediaBlocks.unshift(mediaBlocks.pop());
-
-  const mediaCount = Math.min(mediaBlocks.length, uploadedMarkers.length);
-  const numToK = new Map();
-  for (let k = 0; k < mediaCount; k++) numToK.set(uploadedMarkers[k], k);
-
-  const mediaSet = new Set(mediaBlocks.map(mb => mb.index));
-  const newBlocks = [];
-  const placedK = new Set();
-  let codeIdx = 0, movedImages = 0, movedCode = 0, droppedImages = 0;
-
-  for (let i = 0; i < blocks.length; i++) {
-    if (imgMarkers.has(i)) {
-      const k = numToK.get(imgMarkerNum.get(i));
-      if (k !== undefined) { newBlocks.push(mediaBlocks[k].block); placedK.add(k); movedImages++; }
-      else droppedImages++;
-    } else if (codeMarkers.has(i) && codeIdx < codeAtomics.length) {
-      newBlocks.push(codeAtomics[codeIdx]); codeIdx++; movedCode++;
-    } else if (!mediaSet.has(i)) {
-      newBlocks.push(blocks[i].id);
-    }
+// Supply only the DraftJS surface used by the real browser callback. Observe
+// what reaches onChange, including marker classification and block replacement.
+async function rearrange(blocks, uploadedMarkers, codeAtomicCount, keys) {
+  const draftBlocks = blocks.map(({ id, type, num }) => ({
+    id, getKey: () => id,
+    getText: () => type === 'img' ? '\u200B___IMG_' + num + '___\u200B'
+      : type === 'code' ? '\u200B___CODE_' + (num ?? 0) + '___\u200B' : id,
+    getType: () => type === 'media' ? 'atomic' : 'unstyled',
+    getCharacterList: () => ({ size: 1, first: () => ({ getEntity: () => id }) }),
+  }));
+  class ContentState {
+    getBlocksAsArray() { return draftBlocks; }
+    getEntity() { return { getType: () => 'MEDIA' }; }
+    createEntity(_type, _mutability, { markdown }) { this.key = markdown.split('\n')[1]; return this; }
+    getLastCreatedEntityKey() { return this.key; }
+    getEntityMap() { return {}; }
+    static createContentBlockFromJS({ characterList }) { return { id: characterList[0].entity }; }
+    static createFromBlockArray(items) { return items; }
   }
-  for (let k = 0; k < mediaBlocks.length; k++) {
-    if (!placedK.has(k)) { newBlocks.push(mediaBlocks[k].block); movedImages++; }
+  class EditorState {
+    getCurrentContent() { return new ContentState(); }
+    static push(_old, items) { return items; }
   }
-  return { ids: newBlocks, movedImages, movedCode, droppedImages };
+  let ids;
+  const editor = { __reactFiberTest: { memoizedProps: {
+    editorState: new EditorState(),
+    onChange: items => { ids = items.map(item => item.id); },
+  } } };
+  const page = { evaluate: (fn, args) => fn(args, {
+    querySelector: selector => selector === '.actual-editor' ? editor : null,
+  }) };
+  const codes = Array.from({ length: codeAtomicCount }, (_, i) => ({ content: 'CODE_ATOMIC_' + i }));
+  const result = await replaceMarkers(page, codes, uploadedMarkers, '.actual-editor', keys);
+  assert.ok(result.ok, result.error);
+  return { ...result, ids };
 }
 
-test('replaceMarkers: all images succeed → each media lands at its own marker', () => {
+test('replaceMarkers: all images succeed → each media lands at its own marker', async () => {
   // Upload order img0,img1 → DraftJS appends with img0 (first) last: [m1, m0].
   const blocks = [
     { type: 'text', id: 'T0' },
@@ -69,13 +50,13 @@ test('replaceMarkers: all images succeed → each media lands at its own marker'
     { type: 'media', id: 'MEDIA1' },
     { type: 'media', id: 'MEDIA0' },
   ];
-  const r = rearrange(blocks, [0, 1], 0);
+  const r = await rearrange(blocks, [0, 1], 0);
   assert.deepEqual(r.ids, ['T0', 'MEDIA0', 'T1', 'MEDIA1']);
   assert.equal(r.movedImages, 2);
   assert.equal(r.droppedImages, 0);
 });
 
-test('replaceMarkers: a failed middle image does not shift later images, leaves no marker', () => {
+test('replaceMarkers: a failed middle image does not shift later images, leaves no marker', async () => {
   // img1 failed; uploaded img0,img2 → appended [m2, m0] (img0 first → last).
   const blocks = [
     { type: 'img', num: 0, id: 'IM0' },
@@ -86,7 +67,7 @@ test('replaceMarkers: a failed middle image does not shift later images, leaves 
     { type: 'media', id: 'MEDIA2' },
     { type: 'media', id: 'MEDIA0' },
   ];
-  const r = rearrange(blocks, [0, 2], 0);
+  const r = await rearrange(blocks, [0, 2], 0);
   // img0 at marker0, img2 at marker2 (NOT shifted into marker1), marker1 gone.
   assert.deepEqual(r.ids, ['MEDIA0', 'T1', 'T2', 'MEDIA2']);
   assert.equal(r.movedImages, 2);
@@ -94,38 +75,45 @@ test('replaceMarkers: a failed middle image does not shift later images, leaves 
   assert.ok(!r.ids.includes('IM1'), 'no leftover literal marker block');
 });
 
-test('replaceMarkers: a single failed image (no code) is dropped, not left as text', () => {
+test('replaceMarkers: a single failed image (no code) is dropped, not left as text', async () => {
   const blocks = [
     { type: 'text', id: 'T0' },
     { type: 'img', num: 0, id: 'IM0' }, // failed, no media uploaded
   ];
-  const r = rearrange(blocks, [], 0);
+  const r = await rearrange(blocks, [], 0);
   assert.deepEqual(r.ids, ['T0']);
   assert.equal(r.movedImages, 0);
   assert.equal(r.droppedImages, 1); // > 0 ⇒ real change ⇒ no early-return
 });
 
-test('replaceMarkers: code markers and image markers coexist', () => {
+test('replaceMarkers: code markers and image markers coexist', async () => {
   const blocks = [
     { type: 'img', num: 0, id: 'IM0' },
     { type: 'code', id: 'CM0' },
     { type: 'media', id: 'MEDIA0' },
   ];
-  const r = rearrange(blocks, [0], 1);
+  const r = await rearrange(blocks, [0], 1);
   assert.deepEqual(r.ids, ['MEDIA0', 'CODE_ATOMIC_0']);
   assert.equal(r.movedImages, 1);
   assert.equal(r.movedCode, 1);
 });
 
-test('replaceMarkers: an uploaded image whose marker text vanished is still appended (not lost)', () => {
-  // Marker for img0 missing from the doc, but media exists → safety-net append.
+test('replaceMarkers: a lost code marker must not shift the next code block', async () => {
+  const r = await rearrange([{ type: 'code', num: 1, id: 'second' }], [], 2);
+  assert.deepEqual(r.ids, ['CODE_ATOMIC_1']);
+  assert.equal(r.movedCode, 1);
+});
+
+test('replaceMarkers: an uploaded image whose marker text vanished is still appended (not lost)', async () => {
+  // Marker for img0 missing from the doc, but media exists → safety-net append. Never count it as positioned.
   const blocks = [
     { type: 'text', id: 'T0' },
     { type: 'media', id: 'MEDIA0' },
   ];
-  const r = rearrange(blocks, [0], 0);
+  const r = await rearrange(blocks, [0], 0);
   assert.deepEqual(r.ids, ['T0', 'MEDIA0']);
   assert.equal(r.movedImages, 1);
+  assert.equal(r.unplacedImages, 1);
 });
 
 // The single `unshift(pop())` rotation in x.js is only correct because DraftJS
@@ -134,7 +122,7 @@ test('replaceMarkers: an uploaded image whose marker text vanished is still appe
 // orderings, so it was never actually pinned down. n=3 is the smallest case
 // that distinguishes them — if this ever fails, the rotation no longer matches
 // how DraftJS appends.
-test('replaceMarkers: 3 images — one-step rotation still restores upload order', () => {
+test('replaceMarkers: 3 images — one-step rotation still restores upload order', async () => {
   const blocks = [
     { type: 'img', num: 0, id: 'IM0' },
     { type: 'text', id: 'T1' },
@@ -146,13 +134,13 @@ test('replaceMarkers: 3 images — one-step rotation still restores upload order
     { type: 'media', id: 'MEDIA2' },
     { type: 'media', id: 'MEDIA0' },
   ];
-  const r = rearrange(blocks, [0, 1, 2], 0);
+  const r = await rearrange(blocks, [0, 1, 2], 0);
   assert.deepEqual(r.ids, ['MEDIA0', 'T1', 'MEDIA1', 'T2', 'MEDIA2']);
   assert.equal(r.movedImages, 3);
   assert.equal(r.droppedImages, 0);
 });
 
-test('replaceMarkers: 3 images with the middle one failed keeps the rest aligned', () => {
+test('replaceMarkers: 3 images with the middle one failed keeps the rest aligned', async () => {
   const blocks = [
     { type: 'img', num: 0, id: 'IM0' },
     { type: 'text', id: 'T1' },
@@ -162,7 +150,7 @@ test('replaceMarkers: 3 images with the middle one failed keeps the rest aligned
     { type: 'media', id: 'MEDIA1' },
     { type: 'media', id: 'MEDIA0' },
   ];
-  const r = rearrange(blocks, [0, 2], 0);
+  const r = await rearrange(blocks, [0, 2], 0);
   // img0 → marker0, img2 → marker2, marker1 dropped. MEDIA1 must NOT drift
   // into marker0 just because it sits first in the DOM.
   assert.deepEqual(r.ids, ['MEDIA0', 'T1', 'T2', 'MEDIA1']);
@@ -209,6 +197,33 @@ test('sniffImageExt: rejects truncated buffers instead of guessing', () => {
   assert.equal(sniffImageExt(Buffer.alloc(0)), null);
   assert.equal(sniffImageExt(bytes(0xFF, 0xD8)), null); // too short to be sure
 });
+// ─── x cover selection ──────────────────────────────────────────────────────
+
+const bodyImage = (src) => ({ src, localPath: null, tempPath: undefined });
+
+test('selectCoverImage: frontmatter cover wins over the first body image', () => {
+  // README/usage.md: 「cover 优先，否则自动取正文第一张图」. X used to ignore the
+  // frontmatter field and upload the body's first image instead.
+  const article = { meta: { cover: 'https://cdn.example/cover.jpg' }, filePath: 'posts/a.md' };
+  const picked = selectCoverImage(article, [bodyImage('https://cdn.example/body.png')]);
+  assert.equal(picked.src, 'https://cdn.example/cover.jpg');
+  assert.equal(picked.localPath, null, 'a remote cover is downloaded by the caller');
+});
+
+test('selectCoverImage: a relative frontmatter cover resolves next to the article', () => {
+  const article = { meta: { cover: './img/cover.png' }, filePath: 'posts/a.md' };
+  assert.equal(
+    selectCoverImage(article, []).localPath,
+    resolve('posts', './img/cover.png'),
+  );
+});
+
+test('selectCoverImage: falls back to the first body image, or null', () => {
+  const fallback = selectCoverImage({ meta: {}, filePath: 'posts/a.md' }, [bodyImage('https://cdn/body.png')]);
+  assert.equal(fallback.src, 'https://cdn/body.png');
+  assert.equal(selectCoverImage({ meta: {}, filePath: 'posts/a.md' }, []), null);
+});
+
 // ─── x normalizeHeadings ─────────────────────────────────────────────────────
 
 test('normalizeHeadings: remaps lowest level to h1, deeper to h2', () => {
@@ -270,4 +285,13 @@ test('parseSegments: code fence with an info string (```js {1,2}) parses correct
   assert.equal(codeBlocks[0].content, 'const a = 1;', 'code body intact');
   // The trailing paragraph must remain text — not swallowed into a bogus block.
   assert.ok(segments.some((s) => s.type === 'text' && s.content.includes('outro')));
+});
+test('replaceMarkers: observed upload keys override either DraftJS ordering', async () => {
+  for (const ids of [['a', 'b'], ['b', 'a']]) {
+    const r = await rearrange([
+      { type: 'img', num: 0 }, { type: 'text', id: 'middle' }, { type: 'img', num: 1 },
+      ...ids.map(id => ({ type: 'media', id })),
+    ], [0, 1], 0, ['a', 'b']);
+    assert.deepEqual(r.ids, ['a', 'middle', 'b']);
+  }
 });

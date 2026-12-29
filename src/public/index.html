@@ -4,7 +4,10 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>md-publisher · Markdown 多平台发布</title>
-    <meta name="color-scheme" content="light" />
+    <meta name="color-scheme" content="light dark" />
+    <!-- Applies the last resolved theme before first paint (see theme-init.js).
+         Sync external script because the server's CSP forbids inline scripts. -->
+    <script src="/theme-init.js"></script>
     <!-- Favicon: a data: URI copy of brand/logo-mark-small.svg, URL-encoded by
          hand because a .svg cannot be linked before the build output exists.
          Nothing keeps it in step with that file — if the mark changes, update

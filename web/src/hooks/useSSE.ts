@@ -1,14 +1,16 @@
+import type { EditorResult, LoginStatus, PublishProgress, PublishSnapshot, PublishTarget } from '../api/types';
 import { useEffect, useRef, useState } from 'react';
 
 export interface SSEHandlers {
   log?: (d: { text: string; level?: 'error' }) => void;
   status?: (d: { publishing: boolean }) => void;
-  progress?: (d: { articleIndex: number; articleCount: number; title: string }) => void;
-  platform?: (d: { platform: string; status: string; name?: string }) => void;
-  done?: (d: { results: { success: boolean }[] }) => void;
+  snapshot?: (d: PublishSnapshot) => void;
+  progress?: (d: PublishProgress) => void;
+  platform?: (d: PublishTarget) => void;
+  done?: (d: { results: EditorResult[] }) => void;
   cancelled?: () => void;
   'login-check'?: (d: { status: 'start' | 'done' }) => void;
-  'login-status'?: (d: { id: string; loggedIn: boolean; username?: string }) => void;
+  'login-status'?: (d: { id: string } & LoginStatus) => void;
   'login-wait'?: (d: { platform: string; status: 'waiting' | 'done' }) => void;
   'app-error'?: (d: { message: string }) => void;
 }
@@ -16,6 +18,7 @@ export interface SSEHandlers {
 const EVENTS: (keyof SSEHandlers)[] = [
   'log',
   'status',
+  'snapshot',
   'progress',
   'platform',
   'done',

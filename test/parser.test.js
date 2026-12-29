@@ -40,7 +40,8 @@ test('parseArticleString: strips a BOM when there is no frontmatter', () => {
 test('parseArticleString: empty frontmatter block yields no metadata', () => {
   const a = parseArticleString('---\n---\nBody', 'a.md');
   assert.equal(a.content, 'Body');
-  assert.equal(a.meta.title, '');
+  // No YAML keys — the title is the file-name fallback, not frontmatter data.
+  assert.equal(a.meta.title, 'a');
 });
 
 test('parseArticleString: closing fence may sit at end of file', () => {
@@ -92,15 +93,18 @@ test('parseArticleString: frontmatter title wins over H1', () => {
   assert.equal(a.meta.title, 'FM');
 });
 
-test('parseArticleString: no title when neither frontmatter nor H1', () => {
-  const a = parseArticleString('just text\n## not an h1', 'a.md');
-  assert.equal(a.meta.title, '');
+test('parseArticleString: uses the file name when neither frontmatter nor H1 has a title', () => {
+  // usage.md: 「title 省略时自动取正文第一个一级标题，都没有则使用文件名」。
+  // The GUI list and CLI summary already show this fallback; the publish path
+  // must receive it too, or it fills an empty platform title.
+  assert.equal(parseArticleString('just text\n## not an h1', 'a.md').meta.title, 'a');
+  assert.equal(parseArticleString('just text', 'posts/hello.md').meta.title, 'hello');
 });
 
 test('parseArticleString: coerces non-scalar fields to empty string', () => {
   // YAML can produce objects/arrays where a string is expected
   const a = parseArticleString('---\ntitle:\n  nested: x\ndescription: [1, 2]\n---\nbody', 'a.md');
-  assert.equal(a.meta.title, '');
+  assert.equal(a.meta.title, 'a'); // dropped non-scalar, then file-name fallback
   assert.equal(a.meta.description, '');
 });
 
@@ -198,6 +202,17 @@ test('firstContentImageSrc: ignores images inside fenced code blocks', () => {
   assert.equal(firstContentImageSrc(md), 'real.png');
   assert.equal(firstContentImageSrc('no images'), undefined);
   assert.equal(firstContentImageSrc('![a](first.png)'), 'first.png');
+});
+
+test('firstContentImageSrc: picks the standalone image that stripFirstImage removes', () => {
+  // Treating the inline image as the cover made the platform strip the LATER
+  // standalone image instead — silently deleting body content that was not the
+  // cover while the real cover stayed in the article twice.
+  const md = '前言：见 ![inline](inline.png) 这张图。\n\n![standalone](block.png)\n\n结尾。';
+  assert.equal(firstContentImageSrc(md), 'block.png');
+  const stripped = stripFirstImage(md);
+  assert.ok(!stripped.includes('block.png'), 'the cover image is the one removed');
+  assert.ok(stripped.includes('inline.png'), 'the inline image is not deleted');
 });
 
 // ─── scanArticleDir (offline fs integration) ─────────────────────────────────

@@ -5,27 +5,30 @@
 
 :root {
   /* Palette — warm paper + ink, single cinnabar accent */
-  --paper: #f6f1e7;
-  --paper-raised: #fcfaf3;
-  --paper-sunken: #efe8d8;
+  --paper: #f7f6f2;
+  --paper-raised: #fffefa;
+  --paper-sunken: #f2f0ea;
   --ink: #1c1a17;
   --ink-soft: #5c564c;
-  /* Contrast floors (WCAG AA), measured with relative-luminance:
-       --ink-faint   5.29:1 on paper, 4.72:1 on a seal-washed row (10.5–18px text)
-       --verdigris   4.69:1 on a seal-washed card — the "已登录" line passes
-                    even in the selected state
-       --amber       3.24:1 worst case — NON-TEXT only (the folder glyph)
-       --slug-faint  4.81:1 on --slug-bg (log timestamps)
-     CAUTION on the seal-wash rows: --seal-wash is rgba(194,59,46,0.08), so the
-     number above assumes it composites over paper / paper-raised. Over
-     --paper-sunken it drops to 4.37 and --ink-faint would fail AA. That is why
-     `.manuscript--sel:hover` and `.dir-item--active` REPLACE the :hover
-     paper-sunken rather than stacking on it — keep it that way. */
+  /* Keep secondary text and login status legible on selected rows.
+     Use seal-wash directly over paper-raised, without stacking a hover fill. */
   --ink-faint: #6a6354;
-  --rule: #dad2c2;
+  --rule: #e2ded5;
   --rule-strong: #c8bda6;
+  /* Interactive boundaries (inputs, buttons, checkboxes, switch tracks):
+     >= 3:1 against paper and paper-raised. --rule stays for decoration only. */
+  --rule-control: #857b6a;
   --cinnabar: #c23b2e;
   --cinnabar-deep: #9e2d22;
+  /* Accent-coloured TEXT — in dark mode --cinnabar is a fill colour and too
+     dark to read on graphite, so text uses the lighter cinnabar-deep value. */
+  --cinnabar-text: #c23b2e;
+  /* Text on top of a cinnabar fill (e.g. the dispatch button). */
+  --accent-ink: #f7f6f2;
+  /* Hover/active fills behind light text: darker than cinnabar in BOTH themes
+     (in dark mode --cinnabar-deep is the light TEXT accent, not a darker fill). */
+  --cinnabar-fill-hover: #9e2d22;
+  --cinnabar-fill-active: #83251c;
   --seal-wash: rgba(194, 59, 46, 0.08);
   --amber: #9d781d;
   --airmail: #2e5077;
@@ -43,6 +46,33 @@
     'PingFang SC', 'Microsoft YaHei', monospace;
 
   --kicker: 0.16em; /* editorial label letter-spacing */
+}
+
+/* Dark paper set — same letterpress metaphor on warm graphite. Values mirror
+   web/src/theme.ts DARK; text/accent pairs keep the same AA floors as light. */
+:root[data-theme='dark'] {
+  --paper: #1a1714;
+  --paper-raised: #24201b;
+  --paper-sunken: #12100e;
+  --ink: #ece5d8;
+  --ink-soft: #bdb4a4;
+  --ink-faint: #9c9383;
+  --rule: #3b352d;
+  --rule-strong: #554d41;
+  --rule-control: #857c6b;
+  --cinnabar: #c8493b;
+  --cinnabar-deep: #e07a6a;
+  --cinnabar-text: #e07a6a;
+  --accent-ink: #ffffff;
+  --cinnabar-fill-hover: #b43d31;
+  --cinnabar-fill-active: #9e3329;
+  --seal-wash: rgba(200, 73, 59, 0.16);
+  --amber: #d9b25e;
+  --airmail: #8fb4e0;
+  --verdigris: #7fc08a;
+  --slug-bg: #0f0e0c;
+  --slug-fg: #e8e1d2;
+  --slug-faint: #9c9383;
 }
 
 * {
@@ -78,7 +108,7 @@ a {
 
 /* ---- Layout shell ---- */
 .shell {
-  max-width: 1080px;
+  max-width: 1180px;
   margin: 0 auto;
   padding: 0 28px 64px;
 }
@@ -96,6 +126,7 @@ a {
   color: var(--ink-soft);
 }
 .kicker .cn {
+  margin: 0;
   font-family: var(--font-display);
   font-size: 17px;
   letter-spacing: 0.04em;
@@ -122,13 +153,6 @@ a {
   opacity: 0.85;
 }
 
-/* ---- Double rule (masthead) ---- */
-.double-rule {
-  height: 4px;
-  border-top: 1px solid var(--ink);
-  border-bottom: 1px solid var(--ink);
-}
-
 /* ---- Cards (paper-raised) ---- */
 .sheet {
   background: var(--paper-raised);
@@ -141,17 +165,48 @@ a {
   height: 100%;
 }
 
-/* Inputs/buttons: square, paper, ink — not antd default */
+/* Inputs/buttons: paper, ink — not antd default */
 .ant-input,
 .ant-input-affix-wrapper {
   background: var(--paper-raised) !important;
 }
 .ant-btn-default {
-  border-color: var(--rule);
+  border-color: var(--rule-control);
 }
 .ant-btn-default:not(:disabled):hover {
   border-color: var(--cinnabar);
-  color: var(--cinnabar-deep);
+  color: var(--cinnabar-text);
+}
+
+/* Segmented control: bordered track + a cinnabar inset ring on the selected
+   segment. The stock thumb is within ~1.1:1 of its track on warm paper, so
+   without the ring the active choice was nearly invisible. */
+.ant-segmented {
+  border: 1px solid var(--rule-control);
+}
+.ant-segmented .ant-segmented-item-selected {
+  box-shadow: inset 0 0 0 1.5px var(--cinnabar-text) !important;
+}
+
+/* Switch off-state: antd paints the track with colorTextQuaternary (a 25%
+   grey), which vanishes on paper. Use the control-boundary tone instead;
+   the checked state keeps the primary fill. */
+.ant-switch:not(.ant-switch-checked):not(.ant-switch-disabled) {
+  background: var(--rule-control);
+}
+
+/* Available to screen readers only (dialog headings, focus hints). */
+.sr-only {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0 0 0 0) !important;
+  clip-path: inset(50%) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
 }
 
 /* Tooltips/messages mono for paths & system chatter */
@@ -163,14 +218,14 @@ a {
 /* Scrollbars — thin, ink */
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--rule-strong) transparent;
+  scrollbar-color: var(--rule-control) transparent;
 }
 *::-webkit-scrollbar {
   width: 9px;
   height: 9px;
 }
 *::-webkit-scrollbar-thumb {
-  background: var(--rule-strong);
+  background: var(--rule-control);
   border: 2px solid transparent;
   background-clip: content-box;
   border-radius: 6px;

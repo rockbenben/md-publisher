@@ -80,10 +80,28 @@ function splitFrontmatter(raw) {
   };
 }
 
+// Track top-level Markdown fences, including longer fences around literal
+// examples. A closing fence must use the same character and be at least as long.
+export function codeFenceScanner() {
+  let fence = '';
+  return line => {
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.replace(/\r$/, ''));
+    if (!fence) {
+      if (!match || (match[1][0] === '`' && match[2].includes('`'))) return null;
+      fence = match[1];
+      return 'open';
+    }
+    if (match && match[1].startsWith(fence) && !match[2].trim()) {
+      fence = '';
+      return 'close';
+    }
+    return 'code';
+  };
+}
+
 /**
  * Parse a markdown file, extracting frontmatter metadata and body content.
  * @param {string} filePath - Absolute or relative path to the .md file
- * @returns {{ meta: object, content: string, filePath: string }}
  */
 export function parseArticle(filePath) {
   const raw = readFileSync(filePath, 'utf-8');
@@ -95,7 +113,6 @@ export function parseArticle(filePath) {
  * Used by the upload endpoint to avoid writing temp files.
  * @param {string} raw - Raw markdown content (with optional frontmatter)
  * @param {string} filePath - Virtual file path (for display purposes)
- * @returns {{ meta: object, content: string, filePath: string }}
  */
 export function parseArticleString(raw, filePath) {
   const { data, content } = splitFrontmatter(raw);
@@ -107,14 +124,17 @@ export function parseArticleString(raw, filePath) {
   // fenced code blocks so a `# comment` inside ```...``` isn't mistaken for it.
   let title = str(data.title);
   if (!title) {
-    let inCode = false;
+    const fenced = codeFenceScanner();
     for (const line of content.split('\n')) {
-      if (/^```/.test(line)) { inCode = !inCode; continue; }
-      if (inCode) continue;
+      if (fenced(line)) continue;
       const m = line.match(/^#\s+(.+)$/);
       if (m) { title = m[1].trim(); break; }
     }
   }
+  // Still no title: use the file name. The GUI list and the CLI summary already
+  // display that fallback, so without it the platform title field (and its
+  // success report) disagreed with what the user was shown.
+  if (!title) title = basename(filePath, extname(filePath));
 
   return {
     meta: {
@@ -136,7 +156,7 @@ export function parseArticleString(raw, filePath) {
  * @param {string} dirPath - Absolute path to the directory
  * @param {object} options
  * @param {boolean} options.recursive - Scan subdirectories (default: false)
- * @returns {{ meta: object, content: string, filePath: string }[]}
+ * @returns {ReturnType<typeof parseArticleString>[]}
  */
 export function scanArticleDir(dirPath, { recursive = false } = {}) {
   if (!existsSync(dirPath)) return [];
@@ -370,10 +390,9 @@ const CALLOUT_EMOJI = {
  *  code blocks so a literal `> [!NOTE]` documented inside ```...``` is preserved. */
 export function preprocessCallouts(markdown) {
   const re = /^(>\s*)\[!(WARNING|IMPORTANT|CAUTION|NOTE|TIP)\]\s*$/;
-  let inCode = false;
+  const fenced = codeFenceScanner();
   return markdown.split('\n').map((line) => {
-    if (/^```/.test(line)) { inCode = !inCode; return line; }
-    if (inCode) return line;
+    if (fenced(line)) return line;
     return line.replace(re, (_m, prefix, type) =>
       `${prefix}${CALLOUT_EMOJI[type]} **${type.charAt(0) + type.slice(1).toLowerCase()}**  `);
   }).join('\n');
@@ -382,19 +401,29 @@ export function preprocessCallouts(markdown) {
 // ─── Cover image helpers (shared across platforms) ───────────────────────────
 
 /**
- * Src of the first content image (inline or standalone) that is NOT inside a
- * fenced code block. Keeps the cover off a `![](...)` that only appears inside
- * a ```...``` example. Returns undefined when there is none.
+ * Src of the first STANDALONE image line (`![alt](src)` on its own line) that is
+ * NOT inside a fenced code block. Keeps the cover off a `![](...)` that only
+ * appears inside a ```...``` example. Returns undefined when there is none.
+ *
+ * Inline (mid-sentence) images are deliberately NOT candidates. The cover is
+ * the image `stripFirstImage` removes from the body, and that only ever removes
+ * a standalone line; treating an inline image as the cover made the tool delete
+ * a DIFFERENT, later image from the article. X's segment splitter also only sees
+ * standalone images, so this keeps all platforms pairing the same image.
  */
 export function firstContentImageSrc(content) {
-  let inCode = false;
+  const fenced = codeFenceScanner();
   for (const line of content.split('\n')) {
-    if (/^```/.test(line)) { inCode = !inCode; continue; }
-    if (inCode) continue;
-    const m = line.match(/!\[[^\]]*\]\(([^)]+)\)/);
+    if (fenced(line)) continue;
+    const m = line.match(/^\s*!\[[^\]]*\]\(([^)]+)\)\s*$/);
     if (m) return m[1];
   }
   return undefined;
+}
+
+// Preview the source without fetching or decoding images during a directory scan.
+export function usesBodyCover(article) {
+  return !article.meta.cover && Boolean(firstContentImageSrc(article.content));
 }
 
 /**
@@ -404,10 +433,9 @@ export function firstContentImageSrc(content) {
  */
 export function stripFirstImage(content) {
   const lines = content.split('\n');
-  let inCode = false;
+  const fenced = codeFenceScanner();
   for (let i = 0; i < lines.length; i++) {
-    if (/^```/.test(lines[i])) { inCode = !inCode; continue; }
-    if (inCode) continue;
+    if (fenced(lines[i])) continue;
     if (/^\s*!\[[^\]]*\]\([^)]+\)\s*$/.test(lines[i])) {
       lines.splice(i, 1);
       break;
@@ -416,11 +444,20 @@ export function stripFirstImage(content) {
   return lines.join('\n').replace(/^\n{2,}/, '\n');
 }
 
+// Markdown destinations are URLs, but explicit frontmatter and uploaded cover
+// values are filesystem paths. Decode only Markdown paths, never literal cover
+// file names; strip URI query/fragment before decoding the local path.
+export function markdownImagePath(src) {
+  const path = src.split(/[?#]/, 1)[0];
+  try { return decodeURIComponent(path); } catch { return path; }
+}
+
 const MAX_COVER_SIZE = 5242880; // 5MB
 
 /**
  * Prepare cover image base64 for upload. Downloads once, converts once, caches on article.
- * - Downloads the first image from article markdown (cached in article._coverRaw)
+ * - Downloads the cover source — frontmatter `cover`, else the first standalone body
+ *   image (cached in article._coverRaw)
  * - If format unsupported or oversized, converts to JPEG via Canvas (cached in article._coverJpegB64)
  * @param {Page} page - Playwright page (for Canvas compression)
  * @param {object} article - Article object (result cached on it)
@@ -429,7 +466,8 @@ const MAX_COVER_SIZE = 5242880; // 5MB
  * @param {number} [opts.maxSize=5242880] - Max file size in bytes
  * @returns {Promise<string|null>} base64 string or null
  */
-export async function prepareCoverImage(page, article, { acceptWebp = false, maxSize = MAX_COVER_SIZE } = {}) {
+export async function prepareCoverImage(page, article, { acceptWebp = false, maxSize = MAX_COVER_SIZE, signal } = {}) {
+  signal?.throwIfAborted();
   // 1. Download raw image (cached per article across platforms)
   // Priority: frontmatter `cover` field > first image in content
   if (article._coverRaw === undefined) {
@@ -438,13 +476,17 @@ export async function prepareCoverImage(page, article, { acceptWebp = false, max
     if (rawSrc) {
       try {
         const src = rawSrc.trim().replace(/\?imageMogr2\/format\/webp$/, '');
-        if (/^https?:\/\//.test(src)) {
-          const res = await fetch(src);
+        if (/^https?:\/\//i.test(src)) {
+          const res = await fetch(src, { signal });
           if (res.ok) article._coverRaw = Buffer.from(await res.arrayBuffer());
         } else {
-          article._coverRaw = await readFile(resolve(dirname(article.filePath), src));
+          const local = article.meta?.cover ? src : markdownImagePath(src);
+          if (!/^[\\/]{2}/.test(local) || article.meta?.cover) {
+            article._coverRaw = await readFile(resolve(dirname(article.filePath), local));
+          }
         }
       } catch (err) {
+        if (signal?.aborted) { delete article._coverRaw; signal.throwIfAborted(); }
         console.warn(`⚠ 封面图下载失败: ${rawSrc} — ${err.message}`);
       }
     }

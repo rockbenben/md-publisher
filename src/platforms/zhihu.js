@@ -1,10 +1,15 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { prepareDraft } from './draft.js';
+import { watchCover } from './cover-preview.js';
+import { verifyBody } from './verify-body.js';
+import { editorResult } from '../editor-result.js';
 import chalk from 'chalk';
 import { writeFile, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PLATFORMS } from '../config.js';
-import { withPage, ensureLoggedIn, pasteText, findElement, fillTitle } from '../browser.js';
-import { preprocessCallouts, prepareCoverImage, coverFileMeta, stripFirstImage } from '../parser.js';
+import { withPage, ensureLoggedIn, pasteText } from '../browser.js';
+import { codeFenceScanner, preprocessCallouts, prepareCoverImage, coverFileMeta, stripFirstImage } from '../parser.js';
 
 const config = PLATFORMS.zhihu;
 
@@ -14,85 +19,73 @@ const config = PLATFORMS.zhihu;
  * properly — they cause layout issues after conversion.
  */
 export function transformContent(content) {
-  const lines = content.split('\n');
-  const isImage = lines.map(l => /^\s*!\[/.test(l));
+  const fenced = codeFenceScanner();
   const result = [];
-
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].trim() === '') {
-      // Skip blank line if previous output line was an image
-      if (result.length > 0 && /^\s*!\[.*\]\(.*\)/.test(result[result.length - 1])) continue;
-      // Skip blank line if next non-blank line is an image (linear scan with precomputed flags)
-      let skip = false;
-      for (let j = i + 1; j < lines.length; j++) {
-        if (lines[j].trim() !== '') { skip = isImage[j]; break; }
-      }
-      if (skip) continue;
+  let blanks = [];
+  let afterImage = false;
+  for (const line of content.split('\n')) {
+    const inCode = fenced(line);
+    if (!inCode && !line.trim()) {
+      if (!afterImage) blanks.push(line);
+      continue;
     }
-    result.push(lines[i]);
+    afterImage = !inCode && /^\s*!\[.*\]\(.*\)/.test(line);
+    if (!afterImage) for (const blank of blanks) result.push(blank);
+    blanks = [];
+    result.push(line);
   }
-
-  return result.join('\n');
+  return result.concat(blanks).join('\n');
 }
 
 /**
  * 知乎 - Paste markdown, auto-click "确认并解析" notification bar.
  *
- * The notification uses react-transition-group with classes:
- *   .Notification .Notification-white .Notification-enter-done
- * It only appears for a few seconds after pasting markdown.
- *
- * Solution: Start Playwright locator click BEFORE paste.
- * Playwright auto-waits for .Notification to become visible, then performs
- * a trusted click (isTrusted=true) which React properly handles.
+ * The notification can disappear quickly. Use a single cancellable click
+ * immediately after paste.
  */
 export async function publish(article, options = {}) {
+  const { signal } = options;
+  signal?.throwIfAborted();
   console.log(chalk.blue(`\n📝 正在发布到 ${config.name}...`));
 
   return withPage(config.url, async (page) => {
-    await ensureLoggedIn(page, config);
+    await ensureLoggedIn(page, config, signal);
 
-    // Prepare cover early (extract URL from original content before any stripping)
-    const coverB64 = await prepareCoverImage(page, article).catch(() => null);
+    // Prepare the cover early (frontmatter `cover`, else the body image) before any stripping
+    const coverB64 = await prepareCoverImage(page, article, { signal }).catch(() => null);
 
     let content = article.content;
     if (options.removeCoverImg && coverB64 && !article.meta?.cover) content = stripFirstImage(content);
     const transformed = transformContent(preprocessCallouts(content));
 
-    let filledContent = false;
-
     // Step 1: Fill title
-    const filledTitle = await fillTitle(page, ['textarea[placeholder*="标题"]', 'input[placeholder*="标题"]', '[placeholder*="请输入标题"]'], article.meta.title);
+    const editorEl = await prepareDraft(page, 'zhihu',
+      ['textarea[placeholder*="标题"]', 'input[placeholder*="标题"]', '[placeholder*="请输入标题"]'],
+      ['.public-DraftEditor-content', '[contenteditable="true"]', '.ProseMirror', 'div[role="textbox"]'],
+      article.meta.title, options);
+    const { filledTitle } = editorEl;
 
-    // Step 2: Paste content — start locator click BEFORE paste to catch the notification
-    const editorEl = await findElement(page, ['.public-DraftEditor-content', '[contenteditable="true"]', '.ProseMirror', 'div[role="textbox"]']);
-    if (editorEl) {
-      // Try two locator strategies — Promise.any waits for the first SUCCESS.
-      // Individual .catch() prevents unhandled rejection from the losing promise.
-      const p1 = page.locator('.Notification').getByText('确认并解析').click({ timeout: 20000 }).then(() => 'locator-notification');
-      const p2 = page.getByText('确认并解析').click({ timeout: 20000 }).then(() => 'locator-getbytext');
-      p1.catch(() => {});
-      p2.catch(() => {});
-      const confirmClick = Promise.any([p1, p2]).catch(() => null);
-
-      await pasteText(page, editorEl.selector, transformed);
-      console.log(chalk.green('   ✓ 已粘贴文章内容'));
-      filledContent = true;
-
-      const method = await confirmClick;
-      if (method) {
-        console.log(chalk.green(`   ✓ 已自动点击「确认并解析」(${method})`));
-        await page.waitForTimeout(2000);
-      } else {
-        console.log(chalk.yellow('   ⚠ 未检测到 Markdown 解析提示，可能需要手动点击'));
-      }
+    await pasteText(page, editorEl.selector, transformed, editorEl.beforePaste, signal);
+    // A second copy of this button is rendered far outside the viewport.
+    // Wait for the actionable prompt rather than scrolling to that copy.
+    const prompt = await page.waitForFunction(() => [...document.querySelectorAll('button')].find(b => {
+      if (b.textContent.trim() !== '确认并解析' || b.disabled) return false;
+      const r = b.getBoundingClientRect();
+      return r.width && r.height && b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    }), null, { signal, timeout: 10000 }).catch(() => null);
+    const confirmed = prompt && await prompt.asElement().click({ signal, timeout: 2000 }).then(() => true, () => false);
+    signal?.throwIfAborted();
+    if (confirmed) {
+      console.log(chalk.green('   ✓ 已自动点击「确认并解析」'));
+      await delay(2000, undefined, { signal });
     } else {
-      console.log(chalk.yellow('   ⚠ 未找到编辑器，请手动粘贴内容'));
+      console.log(chalk.yellow('   ⚠ 未检测到 Markdown 解析提示，可能需要手动点击'));
     }
+    const bodyStatus = await verifyBody(page, editorEl.selector, transformed, { signal });
 
     const categories = article.meta.category?.length ? article.meta.category : options.category;
     const tags = article.meta.tag?.length ? article.meta.tag : options.tag;
-    if (filledContent && (categories?.length || tags?.length)) {
+    if (bodyStatus !== 'failed' && (categories?.length || tags?.length)) {
       console.log(chalk.gray('   ℹ 分类/标签请手动设置'));
     }
 
@@ -114,16 +107,17 @@ export async function publish(article, options = {}) {
         // targets the element, avoids covered points) — raw coordinate clicks
         // miss once pasted content shifts the layout under the sticky footer.
         const coverBox = page.locator('.UploadPicture-wrapper').first();
-        await coverBox.scrollIntoViewIfNeeded({ timeout: 5000 });
+        await coverBox.scrollIntoViewIfNeeded({ signal, timeout: 5000 });
 
         console.log(chalk.gray('   ℹ 正在上传封面图片...'));
-        const chooserPromise = page.waitForEvent('filechooser', { timeout: 8000 });
-        await coverBox.click({ timeout: 5000 });
-        const chooser = await chooserPromise;
-        await chooser.setFiles(tmpPath);
+        const verifyCover = await watchCover(page.locator('img[alt="封面图"]:not([contenteditable] img)'));
+        const [chooser] = await Promise.all([
+          page.waitForEvent('filechooser', { signal, timeout: 8000 }),
+          coverBox.click({ signal, timeout: 5000 }),
+        ]);
+        await chooser.setFiles(tmpPath, { signal });
 
-        // Wait for the uploaded cover preview to render before claiming success.
-        await page.locator('img[alt="封面图"]').first().waitFor({ state: 'visible', timeout: 15000 });
+        await verifyCover(undefined, signal);
         setCover = true;
         console.log(chalk.green('   ✓ 已设置封面图片'));
       } catch (err) {
@@ -133,8 +127,21 @@ export async function publish(article, options = {}) {
       }
     }
 
-    const parts = [filledTitle && '标题', filledContent && '内容', setCover && '封面'].filter(Boolean);
-    const message = parts.length ? `已填充${parts.join('、')}` : '未能自动填充，请手动操作';
-    return { success: filledContent, platform: config.name, message };
-  });
+    const extraNotes = [];
+    if (/!\[[^\]]*\]\(/.test(transformed)) {
+      await page.waitForFunction(selector => !document.querySelector(selector)?.querySelector(
+        '.Editable-imageUploader:not(:has(.is-error))'), editorEl.selector, { signal, timeout: 15000 }).catch(() => {});
+      signal?.throwIfAborted();
+      const pending = await page.locator(editorEl.selector).evaluate(el => {
+        const errors = el.querySelectorAll('.Editable-imageUploader-status.is-error').length;
+        if (errors) return errors + ' 张正文图片上传失败，请手动补图';
+        return el.querySelector('.Editable-imageUploader') ? '正文图片仍在上传，请检查结果' : '';
+      });
+      if (pending) extraNotes.push(pending);
+    }
+    signal?.throwIfAborted();
+    return editorResult(config.name, article, {
+      filledTitle, bodyStatus, setCover, extraNotes,
+    });
+  }, signal);
 }

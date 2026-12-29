@@ -4,16 +4,23 @@ import {
   CloseOutlined,
   FileAddOutlined,
   FolderOpenOutlined,
+  LoadingOutlined,
   PlusOutlined,
   ReloadOutlined,
   SearchOutlined,
 } from '@ant-design/icons';
 import { AnimatePresence, motion } from 'motion/react';
-import type { Article, SkippedFile } from '../api/types';
+import type { Article, CoverChoice, PublishSelection, SkippedFile } from '../api/types';
 import SectionLabel from './SectionLabel';
+
+import Preflight from './Preflight';
+import CoverPicker from './CoverPicker';
 
 export default function Manuscripts({
   articles,
+  choices,
+  selection,
+  onChangeCover,
   selected,
   hasDir,
   scanError,
@@ -22,6 +29,8 @@ export default function Manuscripts({
   listCleared,
   articleDir,
   disabled,
+  loading,
+  refreshing,
   onToggle,
   onSelectAll,
   onDeselectAll,
@@ -34,6 +43,9 @@ export default function Manuscripts({
   onOpenSettings,
 }: {
   articles: Article[];
+  selection: PublishSelection;
+  choices: Map<string, CoverChoice>;
+  onChangeCover: (path: string, choice?: CoverChoice) => void;
   selected: Set<string>;
   hasDir: boolean;
   scanError: string;
@@ -42,6 +54,10 @@ export default function Manuscripts({
   listCleared: boolean;
   articleDir: string;
   disabled: boolean;
+  /** First load of settings + default directory has not finished yet. */
+  loading: boolean;
+  /** A manual refresh scan is in flight. */
+  refreshing: boolean;
   onToggle: (filePath: string) => void;
   onSelectAll: () => void;
   onDeselectAll: () => void;
@@ -90,23 +106,21 @@ export default function Manuscripts({
   };
 
   return (
-    <section style={{ marginTop: 26 }}>
+    <section>
       <SectionLabel
-        cn="稿件"
-        en="MANUSCRIPTS"
+        cn="选择稿件"
+        en={`已选 ${selected.size} / ${articles.length}`}
         action={
           <div className="kicker__actions">
-            {articles.length > 0 && (
-              <span className="manuscript-count">共 {articles.length} 篇</span>
-            )}
             {/* 「取消」reads as "abort", not "deselect", and it sits right next to
                 「清空」which removes the rows themselves — the pair that actually
                 needs to be legible is 全选 / 全不选. */}
-            <button onClick={onSelectAll} disabled={disabled || !articles.length}>全选</button>
-            <button onClick={onDeselectAll} disabled={disabled || !articles.length}>全不选</button>
-            <button onClick={clearList} disabled={disabled}>清空列表</button>
-            <button onClick={onRefresh} disabled={disabled}>
-              <ReloadOutlined /> 刷新
+            <Preflight selection={selection} disabled={disabled || loading || refreshing} />
+            <button onClick={onSelectAll} disabled={disabled || loading || !articles.length}>全选</button>
+            <button onClick={onDeselectAll} disabled={disabled || loading || !articles.length}>全不选</button>
+            <button onClick={clearList} disabled={disabled || loading}>清空列表</button>
+            <button onClick={onRefresh} disabled={disabled || loading || refreshing} aria-busy={refreshing}>
+              <ReloadOutlined spin={refreshing} /> {refreshing ? '刷新中' : '刷新'}
             </button>
           </div>
         }
@@ -123,9 +137,9 @@ export default function Manuscripts({
           value={path}
           onChange={(e) => setPath(e.target.value)}
           onPressEnter={submitPath}
-          placeholder="或输入文件 / 目录路径，回车添加"
+          placeholder="输入文件或目录路径"
+          aria-label="文件或目录路径"
           disabled={disabled || adding}
-          style={{ fontFamily: 'var(--font-mono)' }}
         />
         <Button type="primary" icon={<PlusOutlined />} onClick={submitPath} disabled={disabled || !path.trim()} loading={adding}>
           添加
@@ -169,8 +183,12 @@ export default function Manuscripts({
         </p>
       )}
 
-      <div className="manuscript-list sheet">
-        {articles.length === 0 ? (
+      <div className="manuscript-list sheet" aria-busy={loading || refreshing}>
+        {loading ? (
+          <div className="manuscript-loading" role="status">
+            <LoadingOutlined spin /> 正在加载稿件…
+          </div>
+        ) : articles.length === 0 ? (
           <Empty
             className="empty"
             image={Empty.PRESENTED_IMAGE_SIMPLE}
@@ -183,7 +201,7 @@ export default function Manuscripts({
                     ? `目录中的 ${skipped.length} 篇稿件都无法解析`
                     : hasDir
                       ? '该目录下没有稿件文件（支持 .md .markdown .txt 等 8 种扩展名）'
-                      : '在「设置」里配置默认目录，或在上方添加文件 / 路径'
+                      : '选择文件或目录，开始添加稿件'
             }
           >
             {(!hasDir || scanError) && (
@@ -191,7 +209,7 @@ export default function Manuscripts({
                  get there — the only route was the tab two rows up. The same
                  dead end appeared when the configured path itself was bad. */
               <Button onClick={onOpenSettings}>
-                {scanError ? '去设置里修改目录' : '去设置里配置目录'}
+                {scanError ? '去设置里修改目录' : '设置默认目录'}
               </Button>
             )}
           </Empty>
@@ -219,65 +237,59 @@ export default function Manuscripts({
                     delay: query ? 0 : Math.min(i * 0.018, 0.25),
                   }}
                   className={`manuscript${sel ? ' manuscript--sel' : ''}`}
-                  role="checkbox"
-                  aria-checked={sel}
-                  aria-disabled={disabled}
-                  tabIndex={disabled ? -1 : 0}
-                  onKeyDown={(e) => {
-                    if (disabled) return;
-                    if (e.key === ' ' || e.key === 'Enter') {
-                      e.preventDefault();
-                      onToggle(a.filePath);
-                    }
-                  }}
-                  onClick={() => !disabled && onToggle(a.filePath)}
                 >
-                  {/* A decorative mark, not a control: the row itself carries
-                      role=checkbox / aria-checked and handles Space+Enter. The
-                      antd Checkbox that used to sit here was a second checkbox
-                      nested inside the first — announced as "checkbox, checkbox"
-                      and adding a redundant tab stop to every row. */}
-                  <span className={`tick${sel ? ' tick--on' : ''}`} aria-hidden />
-                  {a.cover && (
-                    <img
-                      className="manuscript__cover"
-                      src={a.cover}
-                      alt=""
-                      // Covers are arbitrary remote URLs from article frontmatter.
-                      // Scanning an untrusted folder would otherwise send the
-                      // user's IP (and page URL) to whoever authored the file.
-                      referrerPolicy="no-referrer"
-                      loading="lazy"
-                      onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
-                    />
-                  )}
-                  <div className="manuscript__body">
-                    <Tooltip title={a.title} mouseEnterDelay={0.6} placement="topLeft">
-                      <div className="manuscript__title">{a.title}</div>
-                    </Tooltip>
-                    <div
-                      className="manuscript__path"
-                      title={a.manual ? a.fileName : a.relativePath || a.fileName}
-                    >
-                      {a.manual ? a.fileName : a.relativePath || a.fileName}
-                      {a.description && (
-                        <>
-                          {'  —  '}
-                          {/* Ellipsis only when actually cut: a bare slice ending
-                              mid-word reads as a rendering fault, not a truncation. */}
-                          {a.description.length > 60
-                            ? `${a.description.slice(0, 60)}…`
-                            : a.description}
-                        </>
-                      )}
+                  <div className="manuscript__select"
+                    role="checkbox"
+                    aria-checked={sel}
+                    aria-disabled={disabled}
+                    tabIndex={disabled ? -1 : 0}
+                    onKeyDown={(e) => {
+                      // Enter also commits an IME candidate (e.g. pinyin); toggling
+                      // the row while the user is still composing text is a misfire.
+                      if (disabled || e.nativeEvent.isComposing) return;
+                      if (e.key === ' ' || e.key === 'Enter') {
+                        e.preventDefault();
+                        onToggle(a.filePath);
+                      }
+                    }}
+                    onClick={() => !disabled && onToggle(a.filePath)}
+                  >
+                    {/* A decorative mark, not a control: the row itself carries
+                        role=checkbox / aria-checked and handles Space+Enter. The
+                        antd Checkbox that used to sit here was a second checkbox
+                        nested inside the first — announced as "checkbox, checkbox"
+                        and adding a redundant tab stop to every row. */}
+                    <span className={`tick${sel ? ' tick--on' : ''}`} aria-hidden />
+                    <div className="manuscript__body">
+                      <Tooltip title={a.title} mouseEnterDelay={0.6} placement="topLeft">
+                        <div className="manuscript__title">{a.title}</div>
+                      </Tooltip>
+                      <div
+                        className="manuscript__path"
+                        title={a.manual ? a.fileName : a.relativePath || a.fileName}
+                      >
+                        {a.manual ? a.fileName : a.relativePath || a.fileName}
+                        {a.description && (
+                          <>
+                            {'  —  '}
+                            {/* Ellipsis only when actually cut: a bare slice ending
+                                mid-word reads as a rendering fault, not a truncation. */}
+                            {a.description.length > 60
+                              ? `${a.description.slice(0, 60)}…`
+                              : a.description}
+                          </>
+                        )}
+                      </div>
                     </div>
+                    {a.date && <span className="manuscript__date">{a.date}</span>}
+                    {a.manual && <span className="manuscript__badge">手动</span>}
                   </div>
-                  {a.date && <span className="manuscript__date">{a.date}</span>}
-                  {a.manual && <span className="manuscript__badge">手动</span>}
+                  <CoverPicker article={a} choice={choices.get(a.filePath)} disabled={disabled} onChange={onChangeCover} />
                   {a.manual && (
-                    <Tooltip title="移除">
+                    <Tooltip title="移除" trigger={['hover', 'focus']}>
                       <button
                         className="manuscript__remove"
+                        aria-label={`移除 ${a.title}`}
                         disabled={disabled}
                         onClick={(e) => {
                           e.stopPropagation();

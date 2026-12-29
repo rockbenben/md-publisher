@@ -13,7 +13,7 @@ content platforms (少数派 / 知乎 / 公众号 / 什么值得买 / 掘金 / X
 ## Commands
 
 ```bash
-npm run lint        # ESLint over src/ electron/ test/ e2e/ brand/
+npm run lint        # ESLint over src/ electron/ test/ e2e/ tools/ .github/scripts/
 npm run lint:fix    # same, auto-fixing what is mechanically fixable
 npm test            # node --test (unit)
 npm run check       # lint + unit tests — run this before claiming done
@@ -33,12 +33,14 @@ and the result is meant to be committed. If you change anything under `web/`, yo
 must rebuild and commit `src/public/` too — otherwise the packaged app ships stale
 UI while the source looks correct.
 
-**The GUI server binds loopback only.** `src/gui.js` listens on `HOST`
-(default `127.0.0.1`) and rejects any `/api` request carrying a non-local
-`Origin`. The API has **no authentication**: it can browse the filesystem,
-publish drafts, drive the logged-in Chrome, and shut the app down. Do not widen
-the bind or drop the Origin check without treating it as a security change.
-`HOST=0.0.0.0` is an explicit, warned-about opt-in.
+**The GUI server binds loopback by default; Electron always binds it.**
+API middleware requires the actual request host and exact origin (including
+port), denies cross-origin Fetch Metadata, and requires a per-instance session
+token for every mutation. The renderer obtains it via same-origin
+`/api/session`; trusted Electron main requests carry the separate handshake
+token. Do not allow arbitrary localhost origins or omit the mutation token.
+Standalone HOST=0.0.0.0 still exposes the service to LAN clients and is an
+explicit warned opt-in, not authentication against other local processes.
 
 **Electron identifies its own server by token.** `electron/main.cjs` generates a
 per-boot `MDPUB_TOKEN`, passes it to the `src/gui.js` child, and only opens the
@@ -48,13 +50,56 @@ foreign page into a window that carries the app preload. Don't "simplify" the
 fallback back to a plain `GET /`.
 
 **Publishing is serialised and user-initiated.** Never add an auto-publish step,
-and never call a platform's "发布/确定并发布" button. The whole product promise is
-that the last click is the user's.
+and never click a platform's final publish button — 掘金's 发布 only opens the
+publish drawer, the 确定并发布 confirmation inside it is the user's. The whole
+product promise is that the last click is the user's.
 
 **Platform modules must never throw on cover/formatting failures.** Each platform
 catches its own cover path and returns a boolean; a failed cover still counts as a
 successful publish. Only infrastructure failures (login, navigation, editor not
 found) should reject.
+
+## Desktop shell and theme (the non-obvious bits)
+
+- **The main window is created `show: false` and shown on `ready-to-show`.** That
+  is what keeps startup from flashing a blank white window. Its first-run size is
+  clamped to `screen.getPrimaryDisplay().workAreaSize` (minus 24 DIP) and the
+  minimum is 900×540 so the window still fits a 1080p display at 150–175%
+  scaling. Any code path that brings the window back must go through
+  `showMainWindow()` — `win.show()` alone does not restore a minimized window on
+  Windows.
+- **Native chrome follows the page theme.** `main.tsx` sends the chosen mode
+  (`system` / `light` / `dark`) over the `theme:set` IPC channel; `main.cjs`
+  assigns it to `nativeTheme.themeSource`. Without this, picking 深色 inside the
+  app leaves a light Windows title bar. Plain-browser runs have no preload and
+  skip the call.
+- **Theme tokens are split by role.** `--cinnabar` is for fills/borders,
+  `--cinnabar-text` for accent-coloured text, `--accent-ink` for text on a
+  cinnabar fill, `--cinnabar-fill-hover/active` for hover fills (darker than the
+  base in *both* themes — in dark mode `--cinnabar-deep` is the light text
+  accent). `--rule` is decoration only; anything interactive (inputs, buttons,
+  checkbox ticks, switch tracks) uses `--rule-control`, which holds ≥ 3:1 on
+  paper/raised. Don't fold these back into one token.
+- **First paint uses a cached theme.** `web/public/theme-init.js` is a same-origin
+  sync script (the server's CSP is `script-src 'self'`, so no inline script) that
+  reads `localStorage['mdpub.resolvedTheme']` and sets `data-theme` /
+  `color-scheme` before React loads. `main.tsx` writes that key and keeps the
+  first-paint logic in sync; `settings.json` stays the source of truth once
+  `/api/settings` answers.
+- **Reduced motion needs `MotionConfig`.** `global.css` only zeroes CSS
+  transitions; motion/react animates through WAAPI. `main.tsx` wraps the app in
+  `<MotionConfig reducedMotion="user">` — keep it when adding animated
+  components.
+- **`settings.json` is written atomically and a broken file is backed up.** 
+  `saveSettings()` writes `settings.json.tmp` then renames it over the target;
+  `loadSettings()` renames an unreadable / malformed file to
+  `settings.json.corrupt-<timestamp>` before falling back to defaults. Do not go
+  back to a direct `writeFile` or overwrite a corrupt file in place — the next
+  autosave (theme switch, debounced platform save) would destroy the only copy.
+- **`electron/context-menu.cjs` is pure on purpose.** Electron shows no context
+  menu by default; `main.cjs` builds it from `buildContextMenuTemplate(params)`.
+  Keep the template logic free of `require('electron')` so
+  `test/context-menu.test.js` can run it under `node --test`.
 
 ## Frontmatter
 
@@ -70,18 +115,37 @@ Deliberate behaviours to preserve:
   throws, so the body must not be handed an empty string.
 - The closing fence regex needs the `m` flag — without it `^` anchors to the start
   of the string and a non-empty block is never found.
-- A `---` in the body is not a fence; only the first line after the opening fence
-  closes it.
+- A `---` in the body is not a fence: only a `---` at the very start opens
+  frontmatter, and the first matching line after it closes the block; later `---`
+  lines stay body text.
+- No title anywhere → `meta.title` falls back to the file name (without extension).
+  The GUI list and CLI summary already showed that fallback; the publish path has
+  to get the same value or it fills an empty platform title (`test/parser.test.js`
+  pins this).
+
+## Cover selection
+
+The cover source is frontmatter `cover` if set, otherwise the first **standalone**
+image line in the body (`![alt](src)` on its own line, outside fenced code).
+`firstContentImageSrc()` and `stripFirstImage()` in `src/parser.js` must keep
+sharing that definition: the image removed by 「正文去除首图」 is the image used as
+the cover, so widening one regex without the other deletes a different image than
+the one shown as cover. Inline (mid-sentence) images are deliberately not cover
+candidates and are never stripped. X's `parseSegments()` also only recognises
+standalone images, and `selectCoverImage()` gives the frontmatter field the same
+priority as every other platform.
 
 ## The X platform is the fragile one
 
 `src/platforms/x.js` drives DraftJS through React internals
 (`__reactFiber`, `memoizedProps.editorState`). Things that are easy to break:
 
-- **Positional pairing.** `replaceMarkers` maps images to markers by *position*.
-  A phantom "image inserted" therefore shifts every later image into the wrong
-  slot. That is why `insertImage` verifies the image count actually grew and
-  throws otherwise — do not remove that check.
+- **Marker-number pairing.** Each image marker carries its index in the article,
+  and `replaceMarkers` maps that index to the k-th successfully uploaded media
+  block (upload order). A phantom "image inserted" therefore shifts later images
+  onto the wrong markers and drops the last one. That is why `insertImage`
+  verifies the image count actually grew and throws otherwise — do not remove
+  that check.
 - **The rotation invariant.** DraftJS leaves the *first* uploaded image last and
   the rest in upload order, so a single `unshift(pop())` restores order for any N.
   This is pinned by the n=3 cases in `test/x-platform.test.js`; if you
@@ -91,12 +155,18 @@ Deliberate behaviours to preserve:
 - If positioning fails, the article is reported as **not** successful — the raw
   `___IMG_n___` markers are still in the document.
 
-`test/x-platform.test.js` tests a *replica* of the loop, not the product
-(the real one runs inside `page.evaluate` and cannot be imported). If you touch
-that algorithm, keep the replica byte-faithful or extract the loop into a pure
-module.
+`test/x-platform.test.js` runs the production `replaceMarkers` callback with a
+minimal DraftJS fixture. Extend the fixture when needed and assert the block
+order delivered to `onChange`. Keep the rearrangement logic in production only.
 
 ## Platform selectors
+
+Login status is runtime evidence, not a saved account flag. A timeout, missing
+selector, denied response or unexpected page is unknown, not logged out.
+Only a specific account indicator or an explicit guest/login signal counts.
+Probe public account routes rather than creating editor drafts; do not
+automatically solve access verification. Verify an existing CDP browser's
+profile path before using it.
 
 Selectors for remote sites live in `src/config.js` (login checks) and inside each
 platform module (editor/upload flows). They go stale silently. The failure mode
@@ -154,11 +224,9 @@ back or a mark clipped off the canvas. `brand/` being self-contained is what mak
 this work: html-shot serves only the HTML's own directory (plus `--base`), so a
 `../` reference to `web/node_modules` is refused rather than silently substituted.
 
-## The README hero image goes stale before anything else
+## README hero image
 
-`docs/images/hero.png` is the first-screen screenshot of the GUI. Text changes
-get updated along with the code; a screenshot does not — **re-shoot it whenever
-the UI changes**, otherwise the README shows controls that no longer exist.
+`docs/images/hero.png` is the first-screen screenshot of the GUI. The capture tool is:
 
 ```bash
 node tools/capture-hero.mjs <一个装了几篇 .md 的目录> docs/images/hero.png [publish|settings]

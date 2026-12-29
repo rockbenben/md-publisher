@@ -7,4 +7,6 @@ settings.json
 .shots/
 *.tsbuildinfo
 release/
+release-local/
 .qoder*
+publish-history.sqlite*

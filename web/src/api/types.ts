@@ -1,3 +1,6 @@
+import type { DispatchStatus } from '../../../src/publish';
+export type { DispatchStatus, EditorResult, PublishProgress, PublishTarget, PublishSnapshot } from '../../../src/publish';
+
 // Shared types mirroring the existing Express API contract (src/gui.js).
 
 export interface Platform {
@@ -7,11 +10,19 @@ export interface Platform {
   url: string;
 }
 
+export interface BodyImage { src: string; alt: string }
+export interface CoverChoice {
+  id: string;
+  file?: File;
+  source: '手动封面' | '正文选图' | '图片链接';
+}
+
 export interface Article {
   title: string;
   description: string;
   date: string;
   cover?: string;
+  usesBodyCover: boolean;
   filePath: string;
   fileName: string;
   /** Path relative to the scanned article directory, for disambiguating duplicates. */
@@ -31,16 +42,20 @@ export interface ProjectConfig {
   tag?: string[];
 }
 
+export type ThemeMode = 'system' | 'light' | 'dark';
+
 export interface Settings {
   articleDir?: string;
   defaultPlatforms?: string[];
   chromePath?: string;
   checkUpdates?: boolean;
-  loginStatus?: Record<string, LoginStatus>;
+  theme?: ThemeMode;
 }
 
 export interface LoginStatus {
-  loggedIn: boolean;
+  loggedIn: boolean | null;
+  reason?: string;
+  checkedAt?: number;
   username?: string;
 }
 
@@ -56,8 +71,31 @@ export interface BrowseDirResult {
   error?: string;
 }
 
-/** Per-platform dispatch state shown on the destination cards + postmark. */
-export type DispatchStatus = 'idle' | 'running' | 'done' | 'error';
+export interface PublishSelection {
+  filePaths: string[];
+  coverOverrides: Record<string, string>;
+  removeCoverImg: boolean;
+}
+
+export interface ManuscriptReport {
+  title: string;
+  filePath: string;
+  local: number;
+  remote: number;
+  notes: string[];
+}
+
+export interface HistoryRow {
+  id: number;
+  at: number;
+  filePath: string;
+  title: string;
+  platformId: string;
+  status: 'filled' | 'review' | 'failed' | 'cancelled';
+  message: string;
+  retryable: boolean;
+  draftRef: string | null;
+}
 
 export interface DispatchInfo {
   status: DispatchStatus;

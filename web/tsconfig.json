@@ -14,10 +14,11 @@
     "jsx": "react-jsx",
 
     "strict": true,
+    "allowJs": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
     "noUncheckedSideEffectImports": true
   },
-  "include": ["src", "vite.config.ts"]
+  "include": ["../src/run-jobs.js", "src", "vite.config.ts"]
 }

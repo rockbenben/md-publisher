@@ -4,7 +4,11 @@
 // wrappers deliberately skip jsonOrThrow and let the caller read `.error`.
 import type {
   Article,
+  BodyImage,
   BrowseDirResult,
+  HistoryRow,
+  ManuscriptReport,
+  PublishSelection,
   Platform,
   ProjectConfig,
   Settings,
@@ -19,10 +23,11 @@ async function jsonOrThrow<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-function postJson(url: string, body: unknown): Promise<Response> {
+async function postJson(url: string, body: unknown): Promise<Response> {
+  const { token } = await jsonOrThrow<{ token: string }>(await fetch('/api/session'));
   return fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-MDPUB-Session': token },
     body: JSON.stringify(body),
   });
 }
@@ -68,25 +73,59 @@ export const api = {
     return res.json();
   },
 
-  async publish(payload: {
-    filePaths: string[];
+  async bodyImages(filePath: string) {
+    return jsonOrThrow<BodyImage[]>(await postJson('/api/covers/images', { filePath }));
+  },
+
+  async previewCover(filePath: string, bodySrc?: string) {
+    const res = await postJson('/api/covers/preview', { filePath, bodySrc });
+    if (!res.ok) throw new Error('无法预览本地封面');
+    return res.blob();
+  },
+
+  async uploadCover(file: File) {
+    const { token } = await jsonOrThrow<{ token: string }>(await fetch('/api/session'));
+    return jsonOrThrow<{ id: string }>(await fetch('/api/covers/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-MDPUB-Session': token },
+      body: file,
+    }));
+  },
+
+  async preflight(payload: PublishSelection) {
+    return jsonOrThrow<ManuscriptReport[]>(await postJson('/api/preflight', payload));
+  },
+
+  async publish(payload: PublishSelection & {
     platforms: string[];
     category?: string[];
     tag?: string[];
     autoCover: boolean;
-    removeCoverImg: boolean;
-  }): Promise<void> {
-    await jsonOrThrow(await postJson('/api/publish', payload));
+    allowDuplicates?: boolean;
+  }) {
+    return jsonOrThrow<{ status: string; duplicates?: string[] }>(await postJson('/api/publish', payload));
   },
 
-  async cancelPublish(): Promise<void> {
+  async history() {
+    return jsonOrThrow<HistoryRow[]>(await fetch('/api/history'));
+  },
+
+  async retry(ids: number[], confirmNewDraft: boolean) {
+    await jsonOrThrow(await postJson('/api/history/retry', { ids, confirmNewDraft }));
+  },
+
+  async clearHistory() {
+    await jsonOrThrow(await postJson('/api/history/clear', {}));
+  },
+
+  async cancelPublish(taskId: string): Promise<void> {
     // Must check res.ok: the server answers 400 when nothing is running, and a
     // silent success here would tell the user a cancel is under way when none is.
-    await jsonOrThrow(await postJson('/api/cancel-publish', {}));
+    await jsonOrThrow(await postJson('/api/cancel-publish', { taskId }));
   },
 
   async closeBrowser(): Promise<Response> {
-    return fetch('/api/close-browser', { method: 'POST' });
+    return postJson('/api/close-browser', {});
   },
 
   async openPlatform(platform: string): Promise<void> {
@@ -94,11 +133,11 @@ export const api = {
   },
 
   async checkLogin(): Promise<Response> {
-    return fetch('/api/check-login', { method: 'POST' });
+    return postJson('/api/check-login', {});
   },
 
   async shutdown(): Promise<void> {
-    await fetch('/api/shutdown', { method: 'POST' });
+    await jsonOrThrow(await postJson('/api/shutdown', {}));
   },
 
   /**

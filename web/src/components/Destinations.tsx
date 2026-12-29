@@ -33,10 +33,10 @@ export default function Destinations({
   );
 
   return (
-    <section style={{ marginTop: 26 }}>
+    <section>
       <SectionLabel
-        cn="平台"
-        en="PLATFORMS"
+        cn="选择平台"
+        en={`已选 ${selected.size} / ${platforms.length}`}
         action={
           <Button
             size="small"
@@ -54,7 +54,7 @@ export default function Destinations({
           const ls = loginStatus[p.id];
           const info = dispatch[p.id];
           const sel = selected.has(p.id);
-          const stamped = info?.status === 'done' || info?.status === 'error';
+          const stamped = info?.status === 'done' || info?.status === 'review' || info?.status === 'error';
           return (
             <div
               key={p.id}
@@ -65,7 +65,8 @@ export default function Destinations({
               aria-disabled={disabled}
               tabIndex={disabled ? -1 : 0}
               onKeyDown={(e) => {
-                if (!disabled && (e.key === ' ' || e.key === 'Enter')) {
+                // Ignore the Enter/Space that confirms an IME candidate.
+                if (e.target === e.currentTarget && !disabled && !e.nativeEvent.isComposing && (e.key === ' ' || e.key === 'Enter')) {
                   e.preventDefault();
                   onToggle(p.id);
                 }
@@ -74,52 +75,56 @@ export default function Destinations({
               <div className="dest__row">
                 <span className={`dest__tick${sel ? ' dest__tick--on' : ''}`} aria-hidden />
                 {p.icon && <img className="dest__icon" src={p.icon} width={18} height={18} alt="" />}
-                <span className="dest__name">{p.name}</span>
-                <Tooltip title="在自动化浏览器中打开">
-                  <button
-                    className="dest__open"
-                    aria-label={`打开 ${p.name}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpen(p.id);
-                    }}
-                  >
-                    <ExportOutlined />
-                  </button>
-                </Tooltip>
+                <span className="dest__name" title={p.name}>{p.name}</span>
               </div>
 
               <div className="dest__foot">
-                {info?.status === 'running' ? (
+                {info?.status === 'skipped' ? (
+                  <span className="dest__login dest__login--unknown">未执行</span>
+                ) : info?.status === 'running' ? (
                   <span className="dest__login dest__login--run">
-                    <LoadingOutlined /> 发布中
+                    <LoadingOutlined /> 填写中
                   </span>
-                ) : ls ? (
-                  ls.loggedIn ? (
-                    <span className="dest__login dest__login--in" title={ls.username || '已登录'}>
+                ) : loginChecking && (!ls || ls.reason === 'unchecked') ? (
+                  <span className="dest__login dest__login--unknown">检测中</span>
+                ) : ls?.loggedIn === true ? (
+                    <span className="dest__login dest__login--in" title={'上次检测：' + (ls.checkedAt ? new Date(ls.checkedAt).toLocaleString() : '')}>
                       <span className="dest__pip" /> {ls.username || '已登录'}
                     </span>
-                  ) : (
-                    <span className="dest__login dest__login--out">未登录</span>
-                  )
+                ) : ls?.loggedIn === false ? (
+                  <span className="dest__login dest__login--out">未登录</span>
                 ) : (
-                  // 「未检测」rather than 「未检测登录」: the other two states are
-                  // already about logging in, so the third reads as a third
-                  // login outcome instead of "nobody has checked yet".
-                  <span className="dest__login dest__login--unknown" title="尚未检测登录状态">
-                    未检测
+                  <span className="dest__login dest__login--unknown"
+                    title={ls?.reason === 'page-error' ? '页面加载失败，请重试' : ls?.reason === 'unexpected-page' ? '页面跳转异常，请手动核对' : ls?.reason === 'no-evidence' ? '未找到可靠的账号标识，请手动核对' : '尚未检测登录状态'}>
+                    {ls?.reason && ls.reason !== 'unchecked' ? '待确认' : '未检测'}
                   </span>
                 )}
               </div>
+
+              {/* trigger includes focus: default is hover-only, so keyboard
+                  users never saw the hint for this icon-only button. */}
+              <Tooltip title="在自动化浏览器中打开" trigger={['hover', 'focus']}>
+                <button
+                  className="dest__open"
+                  aria-label={`打开 ${p.name}`}
+                  disabled={disabled || loginChecking}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpen(p.id);
+                  }}
+                >
+                  <ExportOutlined />
+                </button>
+              </Tooltip>
 
               <AnimatePresence>
                 {stamped && (
                   <div className="dest__stamp" key={info!.status}>
                     <Postmark
-                      variant={info!.status === 'done' ? 'published' : 'failed'}
+                      variant={info!.status === 'done' ? 'filled' : info!.status === 'review' ? 'review' : 'failed'}
                       label={p.name}
                       sub={info!.time || ''}
-                      size={86}
+                      size={46}
                       rotate={-8}
                       animate
                     />
@@ -133,7 +138,7 @@ export default function Destinations({
 
       {hasArticles && needsLogin && !disabled && (
         <p className="dest-hint">
-          有平台未登录或未检测：点卡片右侧的 ↗ 打开自动化浏览器登录，登录后点「检测登录」。
+          可先检测登录。状态待确认时，打开平台核对。
         </p>
       )}
     </section>

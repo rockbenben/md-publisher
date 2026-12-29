@@ -1,7 +1,7 @@
 import { useId } from 'react';
 import { motion } from 'motion/react';
 
-type Variant = 'published' | 'failed';
+type Variant = 'filled' | 'review' | 'failed';
 
 interface PostmarkProps {
   variant: Variant;
@@ -32,16 +32,15 @@ export default function Postmark({
   const ringId = `pm-ring-${uid}`;
   const inkId = `pm-ink-${uid}`;
 
-  const color = variant === 'failed' ? '#6b6358' : '#c23b2e';
+  const color = variant === 'failed' ? 'var(--ink-faint)' : 'var(--cinnabar)';
   const r = 50;
   const ringR = 39; // radius the ring-text rides on
   // Full-circle path for the ring text to follow (clockwise from top).
   const ringPath = `M50,50 m 0,-${ringR} a ${ringR},${ringR} 0 1,1 0,${2 * ringR} a ${ringR},${ringR} 0 1,1 0,-${2 * ringR}`;
 
-  const ringText =
-    variant === 'published'
-      ? `${label} ★ 已发布 PUBLISHED ★ `
-      : `${label} ★ 失败 FAILED ★ `;
+  const status = { filled: '已填入', review: '待确认', failed: '失败' }[variant];
+  const english = { filled: 'FILLED', review: 'REVIEW', failed: 'FAILED' }[variant];
+  const ringText = `${label} ★ ${status} ${english} ★ `;
 
   const svg = (
     <svg
@@ -49,7 +48,7 @@ export default function Postmark({
       width={size}
       height={size}
       role="img"
-      aria-label={`${label} ${variant === 'published' ? '已发布' : '失败'}`}
+      aria-label={`${label} ${status}`}
       style={{ display: 'block', overflow: 'visible' }}
     >
       <defs>
@@ -61,7 +60,7 @@ export default function Postmark({
         </filter>
       </defs>
 
-      <g filter={`url(#${inkId})`} stroke={color} fill={color} opacity="0.92">
+      <g filter={`url(#${inkId})`} style={{ color }} stroke="currentColor" fill="currentColor" opacity="0.92">
         {/* Double ring */}
         <circle cx="50" cy="50" r={r - 2} fill="none" strokeWidth="2.4" />
         <circle cx="50" cy="50" r={ringR - 6} fill="none" strokeWidth="1.1" />
