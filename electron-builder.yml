@@ -48,5 +48,8 @@ linux:
     - rpm
   category: Utility
 nsis:
+  # 英文安装器：`release.yml` 的 validate 会强制这两项（仅 en_US、不显示语言选择器）。
+  installerLanguages: [en_US]
+  displayLanguageSelector: false
   oneClick: false
   allowToChangeInstallationDirectory: true

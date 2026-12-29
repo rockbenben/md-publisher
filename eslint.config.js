@@ -1,6 +1,7 @@
 // ESLint flat config for the Node side of the project (ESM backend, CommonJS
 // Electron shell, tests, e2e). The React/TypeScript frontend is type-checked by
-// `tsc --noEmit` during `npm run web:build` and is linted separately in web/.
+// `tsc --noEmit` during `npm run web:build`; web/ has no ESLint config and is
+// ignored below.
 //
 // Why this exists: gui.js and browser.js run only as a server / under Playwright,
 // so an undefined identifier or a shadowed import does not surface until the app
@@ -14,6 +15,7 @@ export default [
     ignores: [
       'node_modules/**',
       'release/**',
+      'release-local/**',
       'src/public/**',
       'web/**',
     ],
@@ -64,14 +66,6 @@ export default [
     },
   },
   {
-    // brand/ holds standalone asset-generation scripts that run IN a browser
-    // (rendered by a headless browser), so they are browser-only, not Node.
-    files: ['brand/**/*.mjs', 'brand/**/*.js'],
-    languageOptions: {
-      globals: { ...globals.browser },
-    },
-  },
-  {
     // Electron main/preload/tray/supervisor are CommonJS (.cjs) and reach for
     // require / module / __dirname.
     files: ['electron/**/*.cjs'],
@@ -83,13 +77,6 @@ export default [
   {
     // Tests use node:test / node:assert and fixtures under tmpdir.
     files: ['test/**/*.js', 'e2e/**/*.mjs'],
-    languageOptions: {
-      globals: { ...globals.node },
-    },
-  },
-  {
-    // brand/ holds standalone asset-generation scripts run with plain node.
-    files: ['brand/**/*.mjs', 'brand/**/*.js'],
     languageOptions: {
       globals: { ...globals.node },
     },

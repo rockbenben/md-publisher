@@ -23,14 +23,14 @@
     "macos": "dmg (安装) + zip (应用内更新必需载体，缺了 macOS 更新必失败)",
     "linux": "AppImage (可自更新) + deb + rpm"
   },
-  "updater": "in-app, mandatory (electron-updater；用户显式同意才下载与安装)",
+  "updater": "Windows NSIS 和 Linux AppImage 使用 electron-updater，下载与安装分别确认。macOS、Windows portable 和 Linux DEB/RPM 从发布页手动更新。",
   "signing": {
     "windows": "未签名：仓库还没有 Azure Artifact Signing 凭据。未签名期间在 release 说明里提示 SmartScreen",
-    "macos": "未签名未公证：仓库还没有 Apple Developer ID 凭据。**macOS 的应用内更新需要已签名的应用**，未签名时更新只能查得到、装不上，release 说明已写明",
+    "macos": "未签名未公证，当前客户端引导用户从发布页手动更新。",
     "linux": "无 OS 签名；用 SHA256SUMS + provenance attestation"
   },
-  "versionSource": "git tag vX.Y.Z；release 工作流的 validate job 断言 tag == package.json version",
-  "release": "validate (tag⇄版本 + 测试) → build (--publish never) → publish (校验清单 + 草稿 + SHA256SUMS + attestation + 人工审批 + make_latest + 匿名核验)",
+  "versionSource": "稳定 Git tag vX.Y.Z，在测试及打包前注入应用的 npm 清单和锁文件",
+  "release": "validate → 多平台构建 → release 环境审批 → 校验草稿资产与摘要 → 按稳定版本决定 Latest → 匿名下载核验。",
   "actionPins": "大版本标签（不钉 SHA）；不用 Dependabot",
   "immutableReleases": "流水线稳定后再开",
   "deviations": [
@@ -42,7 +42,7 @@
     {
       "rule": "macos-not-notarized",
       "reason": "还没有 Apple Developer ID 证书。macOS 产物未签名未公证，首次打开需右键→打开；且 macOS 的应用内更新要求更新包与已装应用同一签名，未签名时更新会装不上——release 说明里已写明手动更新。",
-      "revisitWhen": "拿到 Developer ID 证书当天（届时在 release 工作流填 MAC_CSC_LINK / APPLE_* secrets）"
+      "revisitWhen": "配置 Developer ID 和公证凭据，并完成签名安装版 N→N+1 验收后"
     }
   ],
   "notes": "audit.mjs 只读 platforms 与 deviations[]。rule == 'platforms' 缩小平台矩阵；rule == 发现 id（如 windows-unsigned）把该发现标成「已接受」，不计入 P0/P1/P2。缺 reason 或 revisitWhen 的偏离按漂移报告。"

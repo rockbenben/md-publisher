@@ -20,20 +20,16 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
-    inputs:
-      tag:
-        description: '要重跑的已有 tag，例如 v1.2.3'
-        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
-  cancel-in-progress: false
+  group: release-${{ github.ref_name }}
+  queue: max
 
 env:
-  TAG: ${{ inputs.tag || github.ref_name }}
+  TAG: ${{ github.ref_name }}
   # Playwright 自带的浏览器用不上：这个应用驱动的是**用户自己装好的 Chrome**
   # （src/browser.js 里 connectOverCDP + detectChromePath 找系统上的
   # Chrome/Edge/Chromium/Brave），下载的浏览器只是「系统里一个都没有」时的兜底，
@@ -44,44 +40,48 @@ jobs:
   validate:
     runs-on: ubuntu-22.04
     outputs:
+      commit: ${{ steps.version.outputs.commit }}
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: '${{ env.TAG }}'
-
-      # **tag 是唯一的版本源。** 以前这条是空的：tag 触发发布，但产物里的版本取自
-      # package.json，两边对不对得上没人管——今天恰好一致只是因为手改时没出错。
-      # 现在对不上就直接失败，不把「版本各说各话」的安装包发出去。
-      - id: version
-        name: tag 是唯一的版本源
+      - name: Require the release tag ref
+        if: github.ref_type != 'tag'
         shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-            echo "::error::$TAG is not vX.Y.Z"
-            exit 1
-          fi
-          version="${TAG#v}"
-          pkg=$(node -p "require('./package.json').version")
-          if [ "$pkg" != "$version" ]; then
-            echo "::error::version mismatch: package.json says $pkg, tag $TAG says $version."
-            echo "::error::The tag is the single source of truth, and this job checks out the"
-            echo "::error::tagged commit — so the version has to be bumped ON that commit:"
-            echo "::error::  npm pkg set version=$version"
-            echo "::error::  git commit -am 'chore(release): set version to $version'"
-            echo "::error::  git tag -f $TAG && git push --force origin $TAG"
-            echo "::error::(or cut a new tag whose version the manifest already has)."
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+        run: echo '::error::Dispatch this workflow on the target tag ref' && exit 1
+      - uses: actions/checkout@v7
+        with: { ref: '${{ github.sha }}' }
 
       - uses: actions/setup-node@v7
         with:
           node-version: 26
           cache: npm
 
+      - id: version
+        run: node .github/scripts/release-version.mjs resolve electron
+      - name: Check the remote tag and published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ steps.version.outputs.commit }}
+        run: node .github/scripts/release-state.mjs guard
+      - name: Apply the release version
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: node .github/scripts/release-version.mjs apply electron
       - run: npm ci
+      - name: Verify installed Electron release majors
+        shell: bash
+        run: |
+          node <<'NODE'
+          const targets = require('./.github/desktop-version-targets.json').npm;
+          for (const name of ['electron', 'electron-builder', 'electron-updater']) {
+            const version = require(name + '/package.json').version;
+            if (!/^\d+\.\d+\.\d+$/.test(version) || Number(version.split('.')[0]) !== targets[name]) {
+              throw new Error(name + ': expected stable ' + targets[name] + '.x, installed ' + version);
+            }
+          }
+          NODE
+
+      - name: Verify the English-only NSIS installer
+        run: yq -e '.nsis.installerLanguages == ["en_US"] and .nsis.displayLanguageSelector == false' electron-builder.yml
 
       # 单测是纯 Node 的（electron/supervisor.cjs 不 require electron），
       # 所以这里不需要 Electron 的运行时二进制。
@@ -140,14 +140,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: '${{ env.TAG }}'
+        with: { ref: '${{ needs.validate.outputs.commit }}' }
 
       - uses: actions/setup-node@v7
         with:
           node-version: 26
           cache: npm
 
+      - name: Apply the release version
+        env:
+          APP_VERSION: ${{ needs.validate.outputs.version }}
+        run: node .github/scripts/release-version.mjs apply electron
       - run: npm ci
 
       # Electron ≥ 42 起不再在 postinstall 下载运行时了（Electron 42 起由
@@ -177,11 +180,9 @@ jobs:
           # electron-builder 认的那些名字。**没有 CSC_LINK = 明确的不签名**，
           # electron-builder 会照常出未签名产物（并在 release 说明里提示）。
           #
-          # 以后拿到凭据只要往仓库 secrets 里加同名变量，不用改工作流。
+          # 拿到凭据后可在仓库 secrets 里加同名变量以启用签名。
           #
-          # macOS：Developer ID + 公证。**未签名时 macOS 的应用内更新装不上**
-          # （Squirrel.Mac 要求更新包与已装应用同一签名），所以这两个变量到位之前，
-          # macOS 的更新只是「查得到、装不上」。
+          # macOS：Developer ID + 公证。应用当前走手动更新。
           MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
           MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
           MAC_CSC_IDENTITY: ${{ secrets.MAC_CSC_IDENTITY }}
@@ -213,6 +214,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
+          overwrite: true
           name: dist-${{ matrix.name }}
           if-no-files-found: error
           path: |
@@ -226,6 +228,9 @@ jobs:
             release/latest*.yml
 
   publish:
+    concurrency:
+      group: desktop-release-publication
+      queue: max
     needs: [validate, build]
     runs-on: ubuntu-latest
     # protected environment：在这里配 required reviewers 就是人工审批门。
@@ -237,10 +242,15 @@ jobs:
       attestations: write
       artifact-metadata: write
     env:
+      SOURCE_COMMIT: ${{ needs.validate.outputs.commit }}
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       VERSION: ${{ needs.validate.outputs.version }}
     steps:
+      - uses: actions/checkout@v7
+        with: { ref: '${{ needs.validate.outputs.commit }}' }
+      - uses: actions/setup-node@v7
+        with: { node-version: 26 }
       - uses: actions/download-artifact@v8
         with:
           pattern: 'dist-*'
@@ -312,6 +322,22 @@ jobs:
             exit 1
           fi
 
+      - name: Verify updater payload hashes
+        shell: bash
+        working-directory: release
+        run: |
+          set -euo pipefail
+          for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
+            yq -o=json '.' "$manifest" > "$RUNNER_TEMP/feed.json"
+            jq -e --arg version "${TAG#v}" '.version == $version and (.files | type == "array" and length > 0)' "$RUNNER_TEMP/feed.json" >/dev/null
+            jq -er '.files[] | [.url, .sha512] | @tsv' "$RUNNER_TEMP/feed.json" > "$RUNNER_TEMP/feed.tsv"
+            while IFS=$'\t' read -r name digest; do
+              [[ -n "$name" && "$name" != */* && -f "$name" && -n "$digest" ]]
+              actual=$(openssl dgst -sha512 -binary < "$name" | openssl base64 -A)
+              [[ "$actual" == "$digest" ]] || { echo "::error::$manifest SHA512 mismatch: $name"; exit 1; }
+            done < "$RUNNER_TEMP/feed.tsv"
+          done
+
       - name: SHA256SUMS（LF，在 Linux 上生成）
         # 必须在 Linux 上生成：PowerShell 的 Set-Content 会写 CRLF，
         # sha256sum -c 会全部失败。
@@ -336,9 +362,8 @@ jobs:
           - **Windows**：用 `md-publisher-Setup-<版本>.exe`（NSIS 安装包，**支持应用内更新**）。
             这一个安装包同时含 x64 与 arm64 两个架构，安装时自动选对应架构。
             `md-publisher-<版本>.exe` 是 portable 版，免安装，但**不能自动更新**。
-          - **macOS**：拖入「应用程序」即可（`.dmg`）；**要用应用内更新就下载同版本的
-            `.zip`**（`md-publisher-<版本>-mac.zip` / `-arm64-mac.zip`）。
-          - **Linux**：AppImage 可直接运行（**只有它能自动更新**）；deb/rpm 用于系统安装。
+          - **macOS**：下载对应架构的 `.dmg`，把应用拖入「应用程序」。更新时手动换新包。
+          - **Linux**：AppImage 可在应用内更新，DEB/RPM 使用系统安装和手动更新。
 
           ## 已知提示
 
@@ -346,10 +371,10 @@ jobs:
             SmartScreen 可能拦截。请点「更多信息 → 仍要运行」。
           - **macOS 产物尚未签名公证**：首次打开需要右键 → 打开，或到
             「系统设置 → 隐私与安全性」里放行。
-          - **macOS 的应用内更新需要已签名的应用**。当前未签名，macOS 上更新会
-            提示有新版本、但安装步骤会失败，请手动下载替换。
           EOF
 
+      - name: Check the remote tag and published release
+        run: node .github/scripts/release-state.mjs guard
       - name: 建草稿并上传全部产物
         run: |
           set -euo pipefail
@@ -358,53 +383,28 @@ jobs:
             echo "::error::$TAG 已经发布过了；升版本号再发"
             exit 1
           fi
-          pre=()
-          if [[ "$TAG" == *-* ]]; then pre=(--prerelease); fi
           # `gh release view` 对已认证调用者能解析草稿；草稿只能用 CLI 找，
           # `releases/tags/<tag>` 那个 API 端点不返回草稿。
           if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
             gh release create "$TAG" -R "$REPO" --draft --verify-tag \
-              --title "$TAG" --notes-file notes.md "${pre[@]}"
+              --title "$TAG" --notes-file notes.md
           fi
           gh release upload "$TAG" -R "$REPO" release/* --clobber
 
-      - name: 发布，并把 latest 指到它
+      - name: Publish the verified draft
+        shell: bash
         run: |
           set -euo pipefail
-          # ⚠️ **不能只发草稿了事**：草稿转成已发布时，GitHub **不会**重算
-          # `releases/latest` 指向谁——release 已经是 draft=false、prerelease=false，
-          # `releases/latest` 却仍返回旧版本，端点 `releases/latest/download/latest.json`
-          # 于是 **404**（旧 release 里没有 latest.json）。所以这里一次 PATCH 同时给
-          # `draft=false` 与 `make_latest=true`，不靠 GitHub 自己挪。
-          #
-          # 判据是**看 API 指到谁**，不是看 release 的字段：字段全对而指针没挪，
-          # 端点照样 404。CDN 那层重定向还会再滞后几分钟，属正常——这里判 API，不判 CDN。
-          #
-          # ⚠️ **不能用 `releases/tags/<tag>` 找这条 release**：那个端点**不返回草稿**。
-          # 草稿只能从 release 列表里捞——列表按创建时间倒序，新建的在第一页。
-          id=$(gh api "repos/$REPO/releases?per_page=100" \
-                 --jq "first(.[] | select(.tag_name == \"$TAG\") | .id)")
-          if [ -z "$id" ]; then
-            echo "::error::没找到 tag $TAG 对应的 release"
-            exit 1
-          fi
-          latest=true
-          if [[ "$TAG" == *-* ]]; then latest=false; fi
-          gh api --method PATCH "repos/$REPO/releases/$id" \
-            -F draft=false -f make_latest=$latest > /dev/null
-
+          RELEASE_ID=$(gh release view "$TAG" --repo "$REPO" --json databaseId --jq .databaseId)
+          export RELEASE_ID
+          node .github/scripts/release-state.mjs publish release
       - name: 发布后匿名核验（像真实用户那样）
-        if: ${{ !contains(env.TAG, '-') }}
         run: |
           set -euo pipefail
-          if [ "$(gh api "repos/$REPO/releases/latest" --jq .tag_name)" != "$TAG" ]; then
-            echo "::error::releases/latest 不是 $TAG"
-            exit 1
-          fi
           for m in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
             ok=
             for _ in $(seq 1 10); do
-              if curl -fsSL "https://github.com/$REPO/releases/latest/download/$m" | grep -q "^version: $VERSION$"; then
+              if curl -fsSL "https://github.com/$REPO/releases/download/$TAG/$m" | grep -q "^version: $VERSION$"; then
                 ok=1
                 break
               fi
@@ -427,7 +427,7 @@ jobs:
   # （需要 classic PAT：public_repo、workflow；存成 WINGET_TOKEN；首个版本手工提交）。
   # winget:                                # optional; first version must be submitted manually
   #   needs: publish
-  #   if: ${{ !contains(inputs.tag || github.ref_name, '-') && vars.WINGET_ID != '' }}
+  #   if: ${{ !contains(github.ref_name, '-') && vars.WINGET_ID != '' }}
   #   runs-on: ubuntu-latest
   #   steps:
   #     - name: Token preflight

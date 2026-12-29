@@ -1,5 +1,4 @@
-const { app, dialog } = require('electron');
-const { autoUpdater } = require('electron-updater');
+const { app, dialog, shell } = require('electron');
 
 /**
  * In-app update check.
@@ -40,7 +39,7 @@ const RELEASES_URL = (() => {
  * the stack — the throw would take the whole app down.
  */
 let errorListenerAttached = false;
-function attachErrorListener() {
+function attachErrorListener(autoUpdater) {
   if (errorListenerAttached) return;
   errorListenerAttached = true;
   autoUpdater.on('error', (err) => {
@@ -83,15 +82,55 @@ async function ask(getWindow, message, detail, yes, no) {
  * new version. A click that says nothing is read as "already up to date".
  * manual=false (the background check) stays silent unless there is news.
  *
- * @returns {Promise<string>} upToDate | available | downloaded | failed | skipped
+ * @returns {Promise<string>} upToDate | available | downloaded | failed | skipped | manual
  */
-async function checkForUpdates({ getWindow, manual }) {
-  attachErrorListener();
+let activeCheck;
+function checkForUpdates({ getWindow, manual }) {
+  if (activeCheck) {
+    // A tray or settings check may join the silent startup check.
+    activeCheck.manual ||= manual;
+    return activeCheck.result;
+  }
+  const request = { getWindow, manual };
+  activeCheck = request;
+  request.result = Promise.resolve()
+    .then(() => runCheck(request))
+    .finally(() => { activeCheck = undefined; });
+  return request.result;
+}
+
+async function runCheck(request) {
+  const { getWindow } = request;
   // A development run has no version to compare against the feed with.
   if (!app.isPackaged) {
-    if (manual) await say(getWindow, '开发运行不检查更新', '只有打包后的应用才有更新可查。');
+    if (request.manual) await say(getWindow, '开发运行不检查更新', '只有打包后的应用才有更新可查。');
     return 'skipped';
   }
+  let manualReason;
+  if (process.platform === 'darwin') {
+    manualReason = '当前 macOS 发行版使用手动更新。请下载对应架构的 DMG。';
+  } else if (process.platform === 'win32' && process.env.PORTABLE_EXECUTABLE_DIR) {
+    manualReason = 'Windows 便携版使用手动更新。请下载新版便携包。';
+  } else if (process.platform === 'linux' && !process.env.APPIMAGE) {
+    manualReason = 'Linux 的 DEB / RPM 版使用手动更新。请下载对应架构的安装包。';
+  } else if (process.platform !== 'win32' && process.platform !== 'linux') {
+    manualReason = '请在发布页下载适合当前系统的新版本。';
+  }
+  if (manualReason) {
+    if (!request.manual) return 'skipped';
+    if (!RELEASES_URL) {
+      await say(getWindow, '请手动更新', manualReason);
+    } else if (await ask(getWindow, '请手动更新', manualReason, '打开发布页', '取消')) {
+      try {
+        await shell.openExternal(RELEASES_URL);
+      } catch {
+        await say(getWindow, '没能打开发布页', RELEASES_URL);
+      }
+    }
+    return 'manual';
+  }
+  const { autoUpdater } = require('electron-updater');
+  attachErrorListener(autoUpdater);
   // Report only; the download waits for the user.
   autoUpdater.autoDownload = false;
   // A downloaded update must not install itself on quit — that would be an
@@ -104,11 +143,11 @@ async function checkForUpdates({ getWindow, manual }) {
   } catch (err) {
     const message = err && err.message ? err.message : String(err);
     console.warn(`[update] check failed: ${message}`);
-    if (manual) await say(getWindow, '检查更新失败', `没能连上发布服务器：${message}`);
+    if (request.manual) await say(getWindow, '检查更新失败', `没能连上发布服务器：${message}`);
     return 'failed';
   }
   if (!result || !result.isUpdateAvailable) {
-    if (manual) await say(getWindow, '已是最新版本', '当前运行的就是最新发布版。');
+    if (request.manual) await say(getWindow, '已是最新版本', '当前运行的就是最新发布版。');
     return 'upToDate';
   }
 

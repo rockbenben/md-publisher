@@ -1,4 +1,4 @@
-const { app, BrowserWindow, utilityProcess, dialog, Menu, shell, session, ipcMain } = require('electron');
+const { app, BrowserWindow, utilityProcess, dialog, Menu, shell, session, ipcMain, screen, nativeTheme } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -6,6 +6,7 @@ const crypto = require('node:crypto');
 const { createRestartPolicy } = require('./supervisor.cjs');
 const { buildTray } = require('./tray.cjs');
 const { checkForUpdates } = require('./update-check.cjs');
+const { buildContextMenuTemplate } = require('./context-menu.cjs');
 
 const SERVER = path.join(__dirname, '..', 'src', 'gui.js');
 const PORT = Number(process.env.PORT) || 9870;
@@ -17,6 +18,9 @@ const HANDSHAKE_URL = `${APP_URL}/api/handshake`;
 let win = null;
 let serverProc = null;
 let windowCreated = false;
+// A tray「重启服务」is waiting for the old child to exit: the replacement is
+// forked from that exit event so both never race for PORT.
+let restartRequested = false;
 // Held at module scope on purpose: an unreferenced Tray can be garbage
 // collected, which silently removes the icon from the system tray.
 let tray = null;
@@ -62,7 +66,7 @@ function writeLog(chunk) {
 }
 
 function postCloseBrowser() {
-  const req = http.request(`${APP_URL}/api/close-browser`, { method: 'POST' }, (res) => res.resume());
+  const req = http.request(`${APP_URL}/api/close-browser`, { method: 'POST', headers: { 'x-mdpub-token': HANDSHAKE_TOKEN } }, (res) => res.resume());
   req.on('error', () => {});
   req.end();
 }
@@ -98,13 +102,27 @@ function reloadWindow() {
 }
 
 function restartServer() {
-  if (serverProc) {
-    try { serverProc.kill(); } catch { /* already gone */ }
-    serverProc = null;
-  }
   clearRestartTimer();
-  policy.reset();
-  startServer();
+  if (restartRequested) return; // a restart is already waiting for that exit
+  if (!serverProc) {
+    policy.reset();
+    startServer();
+    return;
+  }
+  // Kill the current child and fork the replacement from its `exit` event.
+  // Forking immediately would race the dying process for PORT and earn an
+  // EADDRINUSE crash loop; leaving `serverProc` in place until then also keeps
+  // the exit handler from treating this deliberate kill as a crash.
+  restartRequested = true;
+  let killed = false;
+  try { killed = serverProc.kill(); } catch { /* already gone */ }
+  if (!killed) {
+    // No exit event is coming (already dead): don't wait for one.
+    serverProc = null;
+    restartRequested = false;
+    policy.reset();
+    startServer();
+  }
 }
 
 function openLogFile() {
@@ -148,9 +166,19 @@ function readSetting(name) {
   });
 }
 
+// Bring the existing main window back from the tray / a second launch / the
+// dock. Restoring first matters: `show()` on a minimized window does not bring
+// it back on Windows, so a tray click on a minimized app looked like a no-op.
+function showMainWindow() {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
 function createWindow() {
   if (windowCreated) {
-    if (win) { win.show(); win.reload(); }
+    if (win) { showMainWindow(); win.reload(); }
     return;
   }
   windowCreated = true;
@@ -158,19 +186,29 @@ function createWindow() {
   // removes it entirely (Alt won't reveal it); on macOS the minimal app menu
   // remains as required by the OS.
   Menu.setApplicationMenu(null);
+  // First-run bounds, clamped to the display's work area. On a 1080p laptop at
+  // 150–175% scaling the work area is shorter than the 920-DIP design height,
+  // and a window created taller than the work area starts with its bottom edge
+  // under the taskbar / off-screen before the user can resize it. The minimum
+  // sizes are deliberately below the common scaled work area (e.g. 1280×672 at
+  // 1920×1080 @150%) so the window can always be resized to fit.
+  const workArea = screen.getPrimaryDisplay().workAreaSize;
+  const width = Math.min(1200, Math.max(360, workArea.width - 24));
+  const height = Math.min(920, Math.max(320, workArea.height - 24));
   win = new BrowserWindow({
-    // Measured: the shell is ~1156w × ~1167h, and the viewport here is
-    // 1186 × 883. So the window shows everything down to the publish button,
-    // with the log panel below the fold — it does NOT fit without scrolling.
-    // The minimums keep it usable when resized down.
-    width: 1200,
-    height: 920,
-    minWidth: 960,
-    minHeight: 640,
+    width,
+    height,
+    minWidth: 900,
+    minHeight: 540,
     title: 'md-publisher',
-    // Electron 44 window-state persistence. With a unique `name`, bounds and
+    // The page paints warm paper, not white: create the window hidden and show
+    // it once the first frame is ready, so startup never flashes a blank white
+    // window while the SPA loads.
+    show: false,
+    backgroundColor: '#f6f1e7',
+    // Electron 44+ window-state persistence. With a unique `name`, bounds and
     // display mode are saved on quit and restored next launch. Without it the
-    // window snaps back to the sizes below on every launch, throwing away the
+    // window snaps back to the sizes above on every launch, throwing away the
     // user's resize — those values then only apply on first run.
     name: 'md-publisher-main',
     windowStatePersistence: true,
@@ -184,7 +222,15 @@ function createWindow() {
       sandbox: true,
     },
   });
+  win.once('ready-to-show', () => { if (win && !win.isDestroyed()) win.show(); });
   win.loadURL(APP_URL);
+  // Electron renders no context menu of its own. Without this, right-clicking a
+  // path input offers no 复制/粘贴 at all — a basic desktop expectation.
+  win.webContents.on('context-menu', (_event, params) => {
+    const template = buildContextMenuTemplate(params);
+    if (!template.length) return;
+    Menu.buildFromTemplate(template).popup({ window: win });
+  });
   // The SPA links out with target="_blank". Without a handler each click
   // spawned a NEW native window that inherited the app's preload — an
   // unexpected chrome window with app privileges. Deny in-app navigation to
@@ -213,7 +259,7 @@ function createWindow() {
       dialog.showErrorBox('md-publisher', `界面反复崩溃（${details.reason}），已停止自动重载。可从托盘菜单重试，详情见日志。\n\n日志：${logFilePath() || '不可用'}`);
       return;
     }
-    if (win && !win.isDestroyed()) { win.show(); win.reload(); }
+    if (win && !win.isDestroyed()) { showMainWindow(); win.reload(); }
   });
   win.webContents.on('did-finish-load', () => { rendererDeaths = 0; });
   win.on('close', (e) => {
@@ -248,20 +294,25 @@ function waitForServer(deadline, cb) {
 function startServer() {
   if (app.isQuitting) return;
   const startedAt = Date.now();
-  serverProc = utilityProcess.fork(SERVER, [], {
+  // Bind the child to a local so the handlers below can tell whether they still
+  // own the current server: an old child's late 'exit' must not clobber the
+  // replacement's handle or be counted as a crash.
+  const proc = utilityProcess.fork(SERVER, [], {
     env: {
       ...process.env,
       NO_OPEN: '1',
       PORT: String(PORT),
+      HOST: '127.0.0.1',
       MDPUB_DATA_DIR: app.getPath('userData'),
       MDPUB_TOKEN: HANDSHAKE_TOKEN,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  serverProc.stdout?.on('data', writeLog);
-  serverProc.stderr?.on('data', writeLog);
-  serverProc.on('message', (msg) => {
-    if (!msg) return;
+  serverProc = proc;
+  proc.stdout?.on('data', writeLog);
+  proc.stderr?.on('data', writeLog);
+  proc.on('message', (msg) => {
+    if (serverProc !== proc || !msg) return;
     // Only trust our own child: it echoes the token we generated.
     if (msg.type === 'listening') {
       if (msg.token && msg.token !== HANDSHAKE_TOKEN) return;
@@ -270,9 +321,18 @@ function startServer() {
       quitApp();
     }
   });
-  serverProc.on('exit', (code) => {
+  proc.on('exit', (code) => {
+    if (serverProc !== proc) return;
     serverProc = null;
     if (app.isQuitting) return;
+    if (restartRequested) {
+      // Deliberate restarts replace the child immediately instead of feeding
+      // the crash-loop policy (which would fork a duplicate after the backoff).
+      restartRequested = false;
+      policy.reset();
+      startServer();
+      return;
+    }
     const { restart, delayMs } = policy.recordExit(Date.now() - startedAt);
     if (restart) {
       clearRestartTimer();
@@ -317,7 +377,7 @@ function start() {
     }, 15000);
   }
   tray = buildTray({
-    onShow: () => { if (win) { win.show(); win.focus(); } },
+    onShow: showMainWindow,
     onReload: reloadWindow,
     onRestartServer: restartServer,
     onCloseBrowser: postCloseBrowser,
@@ -329,19 +389,28 @@ function start() {
   // it cannot run the updater and it cannot show a native dialog, so the
   // main process does the work. The preload exposes exactly this one call.
   ipcMain.handle('update:check', async () => await manualUpdateCheck());
+  // Keep the native window chrome (title bar, system menus) on the same theme
+  // the page is showing. Without this, choosing 深色 inside the app while
+  // Windows is in light mode leaves a light title bar wrapped around a dark
+  // page. `system` is passed through untouched so OS theme changes stay live.
+  ipcMain.on('theme:set', (_event, source) => {
+    if (source === 'system' || source === 'light' || source === 'dark') {
+      nativeTheme.themeSource = source;
+    }
+  });
 }
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); } });
+  app.on('second-instance', () => showMainWindow());
   // Windows uses this id for taskbar grouping and toast identity. Left unset the
   // app is grouped as plain Electron and its notifications carry no identity.
   app.setAppUserModelId('com.seldom.mdpublisher');
   app.whenReady().then(start);
   // Stay alive in the tray when the window is closed (all platforms).
   app.on('window-all-closed', () => { /* no-op: tray keeps the app running */ });
-  app.on('activate', () => { if (win) win.show(); });
+  app.on('activate', () => showMainWindow());
   app.on('before-quit', () => {
     app.isQuitting = true;
     clearRestartTimer();

@@ -45,6 +45,14 @@ jobs:
 
       - run: npm ci
 
+      # Check both lockfiles once. Keep moderate findings visible while upstream
+      # packaging tools still require older minimatch majors.
+      - name: Audit dependencies
+        if: runner.os == 'Linux'
+        run: |
+          npm audit --package-lock-only --audit-level=high --registry=https://registry.npmjs.org
+          npm --prefix web audit --package-lock-only --audit-level=high --registry=https://registry.npmjs.org
+
       # 单测是纯 Node 的（electron/supervisor.cjs 不 require electron），
       # 所以这里不需要 Electron 的运行时二进制。
       - name: Lint
@@ -61,3 +69,12 @@ jobs:
       - name: Build web (tsc --noEmit + vite)
         # tsc --noEmit 是这一仓唯一的类型检查入口，顺带把前端真的构建一遍。
         run: npm run web:build
+
+      - name: Check committed web assets
+        if: runner.os == 'Linux'
+        run: |
+          if [ -n "$(git status --porcelain -- src/public)" ]; then
+            git status --short -- src/public
+            echo "::error::请运行 npm run web:build 并提交 src/public 的全部变更"
+            exit 1
+          fi
