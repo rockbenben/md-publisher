@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { EventEmitter } from 'node:events';
 
 // electron/main.cjs cannot be imported under plain Node (it requires the
 // Electron runtime), so it is evaluated in a VM with stubbed modules — the same
@@ -28,7 +29,7 @@ function fakeProc() {
   };
 }
 
-function load() {
+function load(closeReply) {
   const children = [];
   const dialogs = [];
   const exits = [];
@@ -79,7 +80,25 @@ function load() {
       if (name === 'node:path') return require('node:path');
       if (name === 'node:fs') return require('node:fs');
       if (name === 'node:crypto') return require('node:crypto');
-      if (name === 'node:http') return { get() { return { on() { return this; }, destroy() {} }; } };
+            if (name === 'node:http') return {
+        get() { return { on() { return this; }, destroy() {} }; },
+        request(_url, _options, onResponse) {
+          const req = new EventEmitter();
+          req.setTimeout = () => req;
+          req.destroy = error => req.emit('error', error);
+          req.end = () => {
+            if (closeReply instanceof Error) return req.emit('error', closeReply);
+            const res = new EventEmitter();
+            res.statusCode = closeReply.status;
+            res.resume = () => {};
+            res.setEncoding = () => {};
+            onResponse(res);
+            res.emit('data', JSON.stringify(closeReply.body));
+            res.emit('end');
+          };
+          return req;
+        },
+      };
       if (name === './supervisor.cjs') return { createRestartPolicy: () => policy };
       if (name === './tray.cjs') return { buildTray(handlers) { trayHandlers = handlers; return { destroy() {} }; } };
       if (name === './update-check.cjs') return { checkForUpdates: async () => 'skipped' };
@@ -151,4 +170,35 @@ test('an unexpected child exit is still supervised', async () => {
   assert.equal(ctx.children.length, 2, 'the supervisor restarts a crashed child');
   assert.equal(ctx.exits.length, 1, 'the crash is recorded by the restart policy');
   assert.equal(ctx.dialogs.length, 0);
+});
+
+test('tray close failure surfaces the server explanation', async () => {
+  const ctx = load({ status: 409, body: { error: 'waiting for current task' } });
+  ctx.tray.onCloseBrowser();
+  assert.equal(ctx.dialogs.length, 1);
+  assert.match(ctx.dialogs[0].detail, /waiting for current task/);
+});
+
+test('tray close failure from a verified-profile rejection surfaces the explanation', async () => {
+  const ctx = load({ status: 500, body: { error: 'foreign browser profile' } });
+  ctx.tray.onCloseBrowser();
+  assert.equal(ctx.dialogs.length, 1);
+  assert.match(ctx.dialogs[0].detail, /foreign browser profile/);
+});
+
+test('tray close request failure is not a silent no-op', async () => {
+  const ctx = load(new Error('connect ECONNREFUSED'));
+  ctx.tray.onCloseBrowser();
+  assert.equal(ctx.dialogs.length, 1);
+});
+
+test('successful tray close does not interrupt the user with an error', async () => {
+  const ctx = load({ status: 200, body: { success: true } });
+  ctx.tray.onCloseBrowser();
+  assert.equal(ctx.dialogs.length, 0);
+});
+test('a response lacking explicit close success is treated as a failure', async () => {
+  const ctx = load({ status: 200, body: { unexpected: true } });
+  ctx.tray.onCloseBrowser();
+  assert.equal(ctx.dialogs.length, 1);
 });

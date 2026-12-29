@@ -65,9 +65,34 @@ function writeLog(chunk) {
   try { if (logStream) logStream.write(chunk); } catch { /* logging must never throw */ }
 }
 
+let closeBrowserPending = false;
 function postCloseBrowser() {
-  const req = http.request(`${APP_URL}/api/close-browser`, { method: 'POST', headers: { 'x-mdpub-token': HANDSHAKE_TOKEN } }, (res) => res.resume());
-  req.on('error', () => {});
+  if (closeBrowserPending) return;
+  closeBrowserPending = true;
+  let finished = false;
+  const finish = (error) => {
+    if (finished) return;
+    finished = true;
+    closeBrowserPending = false;
+    if (error && !app.isQuitting) dialog.showErrorBox('无法关闭浏览器', error);
+  };
+  const req = http.request(`${APP_URL}/api/close-browser`, { method: 'POST', headers: { 'x-mdpub-token': HANDSHAKE_TOKEN } }, (res) => {
+    let body = '';
+    res.setEncoding('utf8');
+    res.on('data', chunk => { if (body.length < 8192) body += chunk.slice(0, 8192 - body.length); });
+    res.on('error', () => finish('服务响应中断，请核对浏览器后重试。'));
+    res.on('end', () => {
+      let result;
+      try { result = JSON.parse(body); } catch { /* invalid server response */ }
+      if (res.statusCode === 200 && result?.success === true) return finish();
+      finish(typeof result?.error === 'string' && result.error.trim()
+        ? result.error
+        : '服务未确认浏览器已关闭，请检查服务和浏览器后重试。');
+    });
+  });
+  // The server may still be connecting or verifying a restored profile.
+  req.setTimeout(120000, () => req.destroy(new Error('close timeout')));
+  req.on('error', () => finish('未收到服务确认，请检查服务和浏览器后重试。'));
   req.end();
 }
 
