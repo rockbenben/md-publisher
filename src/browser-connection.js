@@ -43,6 +43,8 @@ let context = null;   // The persistent default context (carries the profile)
 let chromeProc = null; // The detached Chrome we spawned (null if we reconnected)
 /** @type {Promise<import('playwright').BrowserContext> | null} */
 let connecting = null; // mutex: prevents concurrent connect/launch races
+/** @type {Promise<void> | null} */
+let closing = null; // wait for an explicit close before opening a new context
 
 /**
  * Locate a Chromium-based browser to launch with a debugging port. The app
@@ -230,6 +232,7 @@ async function verifyProfile(connectedBrowser) {
  * - Mutex prevents concurrent connect/launch from racing.
  */
 export async function getContext() {
+  if (closing) await closing;
   // Fast path: connected and healthy
   if (context && browser?.isConnected()) return context;
 
@@ -307,14 +310,47 @@ export async function newBlankPage(ctx, signal) {
  * after a server restart reconnected to a pre-existing Chrome).
  */
 export async function closeContext() {
-  // A connect in flight hasn't assigned `browser` yet. Without waiting we'd
-  // no-op and leave the just-launched browser open while reporting success.
-  if (connecting) {
-    try { await connecting; } catch { /* connect failed: nothing to close */ }
+  if (closing) return closing;
+  closing = closeExistingContext();
+  try {
+    await closing;
+  } finally {
+    closing = null;
   }
-  const b = browser;
+}
+
+/** Attach only to a listening browser. A restarted server has no in-memory
+ * handle to its detached Chrome; getContext() is not appropriate here because
+ * it spawns a new browser on ECONNREFUSED. Verify the profile before closing. */
+async function existingBrowserForClose() {
+  let connected;
+  try {
+    connected = await chromium.connectOverCDP(CDP_URL, { timeout: 10000 });
+  } catch (err) {
+    if (err instanceof Error && (('code' in err && err.code === 'ECONNREFUSED')
+      || /\bECONNREFUSED\b/.test(err.message))) return null;
+    throw connectionError('endpoint', '无法连接到自动化浏览器，请检查浏览器后重试', err);
+  }
+  try {
+    await verifyProfile(connected);
+    return connected;
+  } catch (err) {
+    await connected.close().catch(() => {});
+    if (err instanceof Error && 'code' in err && err.code === 'BROWSER_CONNECTION') throw err;
+    throw connectionError('profile', '无法核对浏览器配置目录，请检查浏览器后重试', err);
+  }
+}
+
+async function closeExistingContext() {
+  // A connect in flight may still be opening Chrome. Finish that operation
+  // first; then check the endpoint even if a previous connection was lost.
+  if (connecting) {
+    try { await connecting; } catch { /* recheck the existing endpoint */ }
+  }
+  const b = browser ?? await existingBrowserForClose();
   browser = null;
-  context = null; // Clear immediately so getContext() can reconnect if needed
+  context = null;
+  let closeError;
   if (b) {
     try {
       /** @type {ReturnType<typeof setTimeout> | undefined} */
@@ -323,14 +359,19 @@ export async function closeContext() {
         b.newBrowserCDPSession().then((s) => s.send('Browser.close')),
         new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('close timeout')), 5000); }),
       ]).finally(() => clearTimeout(timer));
-    } catch {
-      // CDP close failed — fall back to just disconnecting
+    } catch (err) {
+      // Disconnecting is not proof that Chrome exited. Keep the error for the
+      // caller; otherwise the GUI reports "closed" while the browser lives.
+      closeError = err;
       try { await b.close(); } catch { /* already gone */ }
     }
   }
   // Backstop: if we spawned it and it's still alive, kill the process
   if (chromeProc && !chromeProc.killed) { try { chromeProc.kill(); } catch {} }
   chromeProc = null;
+  if (closeError) {
+    throw connectionError('disconnect', '无法确认自动化浏览器已关闭，请手动核对后重试', closeError);
+  }
 }
 
 /**
