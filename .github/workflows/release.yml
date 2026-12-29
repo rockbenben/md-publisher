@@ -81,7 +81,8 @@ jobs:
           NODE
 
       - name: Verify the English-only NSIS installer
-        run: yq -e '.nsis.installerLanguages == ["en_US"] and .nsis.displayLanguageSelector == false' electron-builder.yml
+        # Use the locked YAML parser; yq equality against a sequence rejected the correct config.
+        run: node .github/scripts/verify-nsis-language.mjs electron-builder.yml
 
       # 单测是纯 Node 的（electron/supervisor.cjs 不 require electron），
       # 所以这里不需要 Electron 的运行时二进制。
